@@ -9,8 +9,9 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.4.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
-re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources).
+Version 0.4.1 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
+the e2e tests from leaving `vastgpu run-all` processes behind).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -346,13 +347,15 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
   stops at collection otherwise), and `contract` is added on top. `make test-counts`: 82 unit,
-  66 integration, 3 e2e, 3 live, 26 contract.
+  66 integration, 4 e2e, 3 live, 26 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
   only when the code sleeps, so timeouts, poll counts, ledger times, hours and cost are exact.
-  The e2e tests run the installed `vastgpu` command in a fresh process; they wait on its output,
-  never with a sleep. The watchdog script runs with a fake `sleep` that records 5400 s.
+  The e2e tests run the installed `vastgpu` command in a fresh process and process group; they
+  wait on its output, never with a sleep, and however a test ends its process is stopped
+  (SIGTERM, then SIGKILL) and reaped, and a process that outlives it, the fake ssh included,
+  fails the test. The watchdog script runs with a fake `sleep` that records 5400 s.
 - **Contract tests** parse every vast.ai answer shape vastgpu relies on, including both
   field-name variants and the shapes it must refuse. No real vast.ai call has been recorded, so
   every fixture is synthetic; `tests/fixtures/README.md` lists each with its source, and a test

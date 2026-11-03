@@ -4,6 +4,8 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -68,21 +70,60 @@ def test_retries_down_and_reports_open_instance(fake: Fake) -> None:
     assert fake.state_file().exists()
 
 
-def _start(fake: Fake, *args: str, **env: str) -> subprocess.Popen[str]:
-    """The installed `vastgpu` command in a fresh process, with real (not fake) time."""
-    return subprocess.Popen(
+def _gone(pid: int, *, group: bool) -> bool:
+    try:
+        (os.killpg if group else os.kill)(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@contextmanager
+def _running(fake: Fake, *args: str, **env: str) -> Iterator[subprocess.Popen[str]]:
+    """The installed `vastgpu` command in a fresh process (real, not fake, time) and its own
+    process group. However the test ends, vastgpu is stopped (SIGTERM, then SIGKILL) and
+    reaped; a process that outlives that, its fake ssh included, is killed and fails the test."""
+    pidfile = fake.root / "fake-ssh.pid"
+    proc = subprocess.Popen(
         [str(VASTGPU), "--project", str(fake.project), *args],
-        env={**os.environ, **fake.env, "VASTGPU_POLL_SECONDS": "0", **env},
+        env={
+            **os.environ,
+            **fake.env,
+            "VASTGPU_POLL_SECONDS": "0",
+            "FAKE_SSH_PIDFILE": str(pidfile),
+            **env,
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        start_new_session=True,
     )
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:  # the way an owner stops it: vastgpu kills ssh and cleans up
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        leftovers = []
+        if not _gone(proc.pid, group=True):
+            os.killpg(proc.pid, signal.SIGKILL)
+            leftovers.append(f"process group {proc.pid}")
+        if pidfile.exists() and not _gone(ssh := int(pidfile.read_text()), group=False):
+            os.kill(ssh, signal.SIGKILL)  # its own session: vastgpu starts ssh that way
+            leftovers.append(f"fake ssh {ssh}")
+        assert not leftovers, f"outlived the test (killed now): {leftovers}"
 
 
 @pytest.mark.e2e
 def test_installed_command_runs_the_whole_lifecycle(fake: Fake) -> None:
-    proc = _start(fake, *RUN_ALL, "--yes")
-    output, _ = proc.communicate(timeout=60)
+    with _running(fake, *RUN_ALL, "--yes") as proc:
+        output, _ = proc.communicate(timeout=60)
     assert proc.returncode == 0, output
     assert "remote: run done" in output
     assert fake.calls_named("destroy") == [DESTROY]
@@ -93,22 +134,17 @@ def test_installed_command_runs_the_whole_lifecycle(fake: Fake) -> None:
 @pytest.mark.e2e
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
 def test_signal_mid_run_destroys(fake: Fake, sig: signal.Signals) -> None:
-    proc = _start(fake, *RUN_ALL, "--yes", FAKE_SSH_HANG="1")
-    assert proc.stdout is not None
-    seen = []
-    for line in proc.stdout:  # blocks until the remote run prints; ends if vastgpu exits first
-        seen.append(line)
-        if line.strip() == "remote: hanging":
-            break
-    else:
-        pytest.fail("the run never started:\n" + "".join(seen))
-    proc.send_signal(sig)
-    try:
-        rest, _ = proc.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        rest, _ = proc.communicate()
-        pytest.fail("no exit 30 s after the signal:\n" + "".join(seen) + rest)
+    with _running(fake, *RUN_ALL, "--yes", FAKE_SSH_HANG="1") as proc:
+        assert proc.stdout is not None
+        seen = []
+        for line in proc.stdout:  # blocks until the remote run prints; ends if vastgpu exits
+            seen.append(line)
+            if line.strip() == "remote: hanging":
+                break
+        else:
+            pytest.fail("the run never started:\n" + "".join(seen))
+        proc.send_signal(sig)
+        rest, _ = proc.communicate(timeout=30)  # on a timeout, _running kills the group
     output = "".join(seen) + rest
 
     assert proc.returncode == 130, output
@@ -118,3 +154,20 @@ def test_signal_mid_run_destroys(fake: Fake, sig: signal.Signals) -> None:
     assert not fake.state_file().exists()
     assert [r.kind for r in Store(fake.home).records()] == ["up", "down"]  # schema-valid
     assert output.strip().splitlines()[-1].startswith("ledger: p2-kernels instance 7835610")
+
+
+@pytest.mark.e2e
+def test_a_hung_run_is_killed_and_reaped_when_the_test_stops_early(fake: Fake) -> None:
+    """The cleanup itself: leave vastgpu and its ssh hanging, as a failing test would. Stopping
+    it the owner's way still destroys the instance and leaves nothing running."""
+    with _running(fake, *RUN_ALL, "--yes", FAKE_SSH_HANG="1") as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.strip() == "remote: hanging":
+                break
+        ssh = int((fake.root / "fake-ssh.pid").read_text())
+        assert not _gone(ssh, group=False)
+    assert _gone(proc.pid, group=True)
+    assert _gone(ssh, group=False)
+    assert proc.returncode == 130
+    assert fake.calls_named("destroy") == [DESTROY]
