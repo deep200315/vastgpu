@@ -72,7 +72,7 @@ def test_no_key_reaches_any_record(fake: Fake, monkeypatch: pytest.MonkeyPatch) 
     result = fake.invoke("run-all", "--stage", "kernels", "--offer", "1001", "--max-dph", "2.5",
                          "--yes")  # fmt: skip
     assert result.exit_code == 0, result.output
-    assert len(Store(fake.home).records()) == 2  # an up and a down, both valid
+    assert [r.kind for r in Store(fake.home).records()] == ["up", "down", "cost"]  # all valid
 
     written = [p for p in fake.home.rglob("*") if p.is_file()]
     assert any(p.name == "ledger.jsonl" for p in written)

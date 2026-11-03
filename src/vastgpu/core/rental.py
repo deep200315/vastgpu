@@ -5,16 +5,18 @@ import shlex
 import signal
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 
 from vastgpu.config import Settings
-from vastgpu.core import remote, vastai, watchdog
+from vastgpu.core import billing, remote, vastai, watchdog
 from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.project import (
+    bandwidth_usd,
+    estimate_usd,
     fill_env,
     get_any_stage,
     get_stage,
@@ -90,12 +92,12 @@ def ledger_line(rec: DownRecord) -> str:
 
 
 def find_offers(ctx: Ctx, stage_name: str, limit: int) -> list[Offer]:
-    """One search per gpu_name, merged and sorted by price."""
+    """One search per gpu_name, merged, cheapest first by estimated total (estimate_usd)."""
     stage = ctx.stage(stage_name)
     offers: list[Offer] = []
     for name in stage.gpu_names:
         offers += vastai.search_offers(stage_query(stage, name), limit, stage.disk_gb)
-    return sorted(offers, key=lambda o: o.dph)[:limit]
+    return sorted(offers, key=lambda o: (estimate_usd(stage, o, stage.max_hours), o.dph))[:limit]
 
 
 # How many offers per gpu_name a re-check or --cheapest reads.
@@ -129,9 +131,12 @@ def recheck_offer(stage: Stage, offer_id: int, max_dph: float) -> Offer | None:
     return offer
 
 
-def cheapest_offers(stage: Stage, max_dph: float) -> list[Offer]:
-    """Every offer the stage's query lists now that fits the stage and --max-dph, cheapest first."""
-    found = sorted(_search(stage).values(), key=lambda o: o.dph)
+def cheapest_offers(stage: Stage, max_dph: float, hours: float | None = None) -> list[Offer]:
+    """Every offer the stage's query lists now that fits the stage and --max-dph, cheapest
+    first by estimated total: dph for `hours` (default the stage's max_hours) plus the
+    stage's expected bandwidth at each host's price."""
+    h = stage.max_hours if hours is None else hours
+    found = sorted(_search(stage).values(), key=lambda o: (estimate_usd(stage, o, h), o.dph))
     return [o for o in found if not offer_problems(stage, o, max_dph)]
 
 
@@ -187,7 +192,7 @@ def plan_up(
 
     candidates: list[tuple[int, Offer | None]]
     if cheapest:
-        fitting = cheapest_offers(stage, max_dph)
+        fitting = cheapest_offers(stage, max_dph, hours)
         if not fitting:
             raise VastgpuError(f"no offer fits stage {stage.name} at <= ${max_dph:.4f}/h now")
         candidates = [(o.id, o) for o in fitting[:CHEAPEST_TRIES]]
@@ -202,9 +207,10 @@ def plan_up(
         )
         say(
             f"cost estimate: ${first.dph:.4f}/h x {hours:g} h = ${first.dph * hours:.2f}, the "
-            f"most this rental can cost before the watchdog destroys it (its clock starts when "
-            f"it arms, a few minutes after create)"
+            f"most this rental can cost in GPU and disk time before the watchdog destroys it "
+            f"(its clock starts when it arms, a few minutes after create)"
         )
+        say(_bandwidth_line(stage, first))
     else:
         say(
             f"offer {first_id} is not in this search's sample (vast.ai samples offers "
@@ -213,6 +219,19 @@ def plan_up(
         )
         say(f"cost ceiling: ${max_dph:.4f}/h (--max-dph) x {hours:g} h = ${max_dph * hours:.2f}")
     return Plan(stage, label, hours, max_dph, candidates)
+
+
+def _bandwidth_line(stage: Stage, offer: Offer) -> str:
+    """Bandwidth is billed per GB on top of dph, so no watchdog bounds it."""
+
+    def price(p: float | None) -> str:
+        return "?" if p is None else f"${p:.4f}"
+
+    return (
+        f"bandwidth, billed on top: {price(offer.inet_down_cost)}/GB down, "
+        f"{price(offer.inet_up_cost)}/GB up; the stage expects {stage.expected_download_gb:g} GB "
+        f"down and {stage.expected_upload_gb:g} GB up, about ${bandwidth_usd(stage, offer):.2f}"
+    )
 
 
 def create(ctx: Ctx, plan: Plan, pair: str | None = None) -> tuple[InstanceState, bool]:
@@ -706,10 +725,42 @@ def run_all(
         finally:
             hold()
             code = final_down(ctx, stage_name, label, code)
-    record = last_down(ctx, label, began)
-    if record is not None:
-        say(ledger_line(record))
+    report_costs(ctx, [label], began, wait=code != 130)
     return code
+
+
+def report_costs(
+    ctx: Ctx, labels: Sequence[str], began: datetime, *, wait: bool = True
+) -> list[DownRecord]:
+    """After run-all's downs: each rental's ledger line, then what vast.ai billed (bandwidth
+    and storage included), recorded in the ledger. A ledger or invoice problem here is only
+    a warning: the instances are gone, and the run's exit code is the run's."""
+    try:
+        downs = [d for label in labels if (d := last_down(ctx, label, began)) is not None]
+    except VastgpuError as e:
+        warn(f"warning: could not read the ledger back: {e}")
+        return []
+    for d in downs:
+        say(ledger_line(d))
+    if not downs:
+        return []
+    billed, problem = billing.fetch_billed(  # after a signal: one read, no waiting
+        downs,
+        clock=ctx.clock,
+        tries=ctx.settings.invoice_tries if wait else 1,
+        wait_s=ctx.settings.invoice_wait_s,
+    )
+    billing.record_billed(ctx.store, downs, billed, ctx.clock)
+    for d in downs:
+        if d.instance_id in billed:
+            say(f"{d.label}: {billing.describe(billed[d.instance_id], d.cost)}")
+        else:
+            why = f" ({problem})" if problem else ""
+            say(
+                f"{d.label}: not in vast.ai's invoices yet{why}; run `vastgpu ledger "
+                f"--reconcile` later for the billed cost (bandwidth and storage included)"
+            )
+    return downs
 
 
 def pull_after_run(ctx: Ctx, stage_name: str, code: int) -> int:

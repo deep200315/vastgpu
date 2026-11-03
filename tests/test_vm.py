@@ -75,7 +75,7 @@ def test_offers_command_searches_vms_and_shows_the_column(vm: Fake) -> None:
     (search,) = vm.calls_named("search", "offers")
     assert "vms_enabled=true" in search[2].split()
     lines = result.output.splitlines()
-    assert lines[0].split()[-2:] == ["VM", "location"]
+    assert lines[0].split()[-8:] == ["VM", "$/GB", "dn", "$/GB", "up", "est.", "$", "location"]
     assert "yes" in lines[2].split() and "no" in lines[1].split()  # cheapest first
     assert "vm stage" in result.output
 
@@ -114,8 +114,8 @@ def test_run_all_on_a_vm_moves_files_over_ssh(vm: Fake) -> None:
     assert "cd /workspace/p2 && tar -cf - -- results" in remote
     assert (vm.project / "results" / "pulled.txt").exists()
     assert "warning: results path 'profiles' did not come back" in result.output
-    up, down = vm.ledger_lines()
-    assert (up["kind"], up["vm"], down["kind"]) == ("up", True, "down")
+    up, down, cost = vm.ledger_lines()
+    assert (up["kind"], up["vm"], down["kind"], cost["kind"]) == ("up", True, "down", "cost")
 
 
 @pytest.mark.unit

@@ -13,11 +13,12 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from vastgpu.schemas.vast import CreateResult, DestroyResult, Instance, Offer
+from vastgpu.schemas.vast import CreateResult, DestroyResult, Instance, InvoiceLine, Offer
 
 CONFIRMED_VERSION = "1.10.0"  # the vastai release whose source these parsers were checked against
 API_TIMEOUT_S = 300.0
@@ -157,6 +158,18 @@ def search_offers(query: str, limit: int, storage_gb: int) -> list[Offer]:
         ]
     )
     return parse_offers(out)
+
+
+def show_charges(since: date) -> list[InvoiceLine]:
+    """Charge lines from the start of the UTC day `since` until now. A date, not a time: the
+    CLI filters rows by their timestamp, which is the start of the day (billing.py:72-95)."""
+    out = call(
+        ["show", "invoices", "--only_charges", "--start_date", since.isoformat()], timeout=120
+    )
+    data = _json(out, "show invoices")
+    if not isinstance(data, list):
+        raise VastaiError(f"show invoices: expected a JSON list, got {type(data).__name__}")
+    return [_model(InvoiceLine, row, "show invoices") for row in data]
 
 
 def create_instance(offer_id: int, image: str, disk_gb: int, label: str, onstart_file: str) -> int:

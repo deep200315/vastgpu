@@ -1,15 +1,34 @@
-"""vastgpu's own records: the per-label state file and the append-only ledger."""
+"""vastgpu's own records: the per-label state file and the append-only ledger.
+
+One ledger is shared by every project on this Mac, and each project may run its own vastgpu
+version (vastgpu 0.7.0 crashed on a 0.8.0 record's new `pair` field). So every record is read
+tolerantly: a field this version does not know is kept (and written back with a state file),
+and a ledger line of a kind it does not know is kept as UnknownRecord and left out of sums.
+Each ledger line records the vastgpu version that wrote it.
+"""
 
 from datetime import datetime
-from typing import Annotated, Literal
+from importlib.metadata import version
+from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+
+WRITER = version("vastgpu")
 
 
-class InstanceState(BaseModel):
+class Tolerant(BaseModel):
+    """Unknown fields are kept, not refused: other vastgpu versions share these files."""
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class Versioned(Tolerant):
+    # The vastgpu version that wrote the line (Store.append stamps it); None before 0.10.0.
+    vastgpu: str | None = None
+
+
+class InstanceState(Tolerant):
     """`instances/<label>.json`: the instance this project+stage currently rents."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     project: str
     stage: str
@@ -33,9 +52,7 @@ class InstanceState(BaseModel):
     extra_commits: dict[str, str] = Field(default_factory=dict)  # repo dir name -> sha
 
 
-class UpRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class UpRecord(Versioned):
     kind: Literal["up"] = "up"
     label: str
     project: str
@@ -54,9 +71,7 @@ class UpRecord(BaseModel):
     pair: str | None = None  # the paired stage's label when rented as one side of a pair
 
 
-class DownRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class DownRecord(Versioned):
     kind: Literal["down"] = "down"
     label: str
     instance_id: int
@@ -84,10 +99,8 @@ class DownRecord(BaseModel):
         )
 
 
-class KaggleRunState(BaseModel):
+class KaggleRunState(Tolerant):
     """`kaggle/<label>.json`: the Kaggle kernel run `push` started and `pull` has not closed."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     project: str
     stage: str
@@ -104,10 +117,8 @@ class KaggleRunState(BaseModel):
     pushed_at: AwareDatetime
 
 
-class KaggleRecord(BaseModel):
+class KaggleRecord(Versioned):
     """One Kaggle kernel run, written by `pull`. Free in dollars; it spends GPU quota."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     kind: Literal["kaggle"] = "kaggle"
     label: str
@@ -131,8 +142,58 @@ class KaggleRecord(BaseModel):
     missing_results: list[str] = Field(default_factory=list)
 
 
-LedgerRecord = Annotated[UpRecord | DownRecord | KaggleRecord, Field(discriminator="kind")]
-LEDGER_RECORD: TypeAdapter[UpRecord | DownRecord | KaggleRecord] = TypeAdapter(LedgerRecord)
+class BilledCost(Tolerant):
+    """What vast.ai billed for one instance, from its invoice lines (`vastai show invoices`).
+    dph covers GPU and storage while the instance exists; bandwidth is billed per GB on top."""
+
+    gpu_usd: float = 0.0
+    storage_usd: float = 0.0
+    download_usd: float = 0.0
+    upload_usd: float = 0.0
+    other_usd: float = 0.0  # lines vastgpu could not classify; see `other`
+    download_gb: float = 0.0
+    upload_gb: float = 0.0
+    lines: int  # invoice lines summed
+    other: list[str] = Field(default_factory=list)  # their descriptions
+
+    @property
+    def bandwidth_usd(self) -> float:
+        return self.download_usd + self.upload_usd
+
+    @property
+    def total_usd(self) -> float:
+        return self.gpu_usd + self.storage_usd + self.bandwidth_usd + self.other_usd
+
+
+class CostRecord(Versioned):
+    """An instance's billed cost, read from vast.ai's invoices after down (or by
+    `ledger --reconcile`). A later record for the same instance replaces an earlier one."""
+
+    kind: Literal["cost"] = "cost"
+    label: str
+    instance_id: int
+    fetched_at: AwareDatetime
+    billed: BilledCost
+
+
+class UnknownRecord(Tolerant):
+    """A ledger line of a kind this version does not know (written by a newer vastgpu)."""
+
+    kind: str
+
+
+KNOWN_RECORDS: dict[str, type[Tolerant]] = {
+    "up": UpRecord,
+    "down": DownRecord,
+    "kaggle": KaggleRecord,
+    "cost": CostRecord,
+}
+LedgerRecord = UpRecord | DownRecord | KaggleRecord | CostRecord | UnknownRecord
+
+
+def parse_record(data: dict[str, Any]) -> LedgerRecord:
+    model = KNOWN_RECORDS.get(str(data.get("kind")), UnknownRecord)
+    return model.model_validate(data)  # type: ignore[return-value]
 
 
 class Rental(BaseModel):
@@ -149,9 +210,10 @@ class Rental(BaseModel):
     started_at: AwareDatetime
     ended_at: AwareDatetime | None
     hours: float  # so far, for an open rental
-    cost: float  # so far, for an open rental
+    cost: float  # so far, for an open rental, at the instance's dph (GPU and storage only)
     open: bool
     pair: str | None = None
+    billed: BilledCost | None = None  # from vast.ai's invoices, once read
 
 
 class LedgerSummary(BaseModel):
@@ -166,3 +228,7 @@ class LedgerSummary(BaseModel):
     kaggle_hours_last_7_days: float = 0.0  # GPU sessions only; CPU sessions spend no GPU quota
     # Assumed (VASTGPU_KAGGLE_WEEKLY_GPU_HOURS); `kaggle quota` shows the real one.
     kaggle_weekly_quota_hours: float
+    # Closed rentals with billed costs read from vast.ai, and their total (GPU, storage and
+    # bandwidth); the rest still show only the dph estimate.
+    billed_count: int = 0
+    billed_total: float = 0.0

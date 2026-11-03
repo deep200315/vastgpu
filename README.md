@@ -13,7 +13,7 @@ A paired stage rents two vast.ai instances as one: a model box that serves on it
 and a runner that reaches it through an ssh tunnel, so several cheap GPUs can stand in for one
 expensive one. See "Paired stages" below.
 
-Version 0.9.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.10.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
@@ -23,7 +23,9 @@ diagnostics before destroying an instance that did not arm, 0.8.0 adds paired st
 every run its watchdog deadline as `VASTGPU_DEADLINE_UTC`, lets `vm = false` keep VM machines
 out, and leaves out the `cuda_vers` search terms below 12 that vast.ai answers with nothing,
 0.9.0 arms a VM's watchdog with the owner's destroy-only key, since a VM has no
-`CONTAINER_API_KEY`).
+`CONTAINER_API_KEY`, 0.10.0 records what vast.ai really billed, bandwidth and storage included,
+prices bandwidth into offers and `--cheapest`, and reads ledgers written by any vastgpu
+version).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -67,9 +69,9 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 | `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
 | `pull --stage S` | For each results path, `ssh ... 'cd <remote_dir> && tar -cf - -- <path>'` into a temp file, unpacked into the project with Python's `tarfile` (the `data` filter: no absolute paths, nothing outside the project). A missing path is a warning with ssh's exit code and tar's message. |
 | `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. For a paired stage, both sides that are recorded, each even if the other fails. |
-| `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Prints the ledger line at the end. |
+| `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Ends with the ledger line (dph x hours) and then what vast.ai billed (see "Billed cost"). |
 | `run-all --stage P --cheapest --model-max-dph X --runner-max-dph Y --max-cost Z [--max-hours H] --yes` | A paired stage: both sides rented, model then runner run, both pulled, both destroyed on every exit path. See "Paired stages". |
-| `ledger [--json]` | Every rental: start, end, label, instance, offer, real $/h, hours, cost, and the total. Open rentals (an `up` with no `down`) are flagged with `!!! OPEN RENTAL` and the exact `down` command. |
+| `ledger [--json] [--reconcile [--days 14]]` | Every rental: start, end, label, instance, offer, real $/h, hours, cost at dph, and, once read, what vast.ai billed and its bandwidth part, with totals. `--reconcile` first reads the invoices for the rentals closed in the last `--days` days and records any bill that is new or changed. Open rentals (an `up` with no `down`) are flagged with `!!! OPEN RENTAL` and the exact `down` command. |
 
 ### What `up` does, in order
 
@@ -151,7 +153,10 @@ results = ["results", "profiles"]               # paths under remote_dir that pu
 max_hours = 3.0                                 # default watchdog / --max-hours ceiling
 extra_query = ["reliability>0.98", "verified=true", "rentable=true"]   # optional
 env = { K4_EXAMPLE = "1" }                      # optional, exported for setup and run
-vm = false                                      # optional: true rents a KVM virtual machine
+vm = false                                      # optional: true a KVM VM, false never a VM-capable machine
+expected_download_gb = 30                       # optional: traffic priced into each offer's estimate
+expected_upload_gb = 1                          # optional
+max_inet_down_cost = 0.02                       # optional: refuse hosts above this $/GB (also max_inet_up_cost)
 
 [[extra_repo]]                                  # optional, any number
 path = "../02-one-kernel-four-ways"             # local git repo, relative to the project dir
@@ -313,6 +318,32 @@ writable; uploads pass `-t` so Kaggle keeps tabular files as they are. Still not
 Kaggle mounts the dataset (hence the search), the temp dir's size (a project with torch needs
 several GB), and whether a session's quota counts queue time. The Kaggle image runs Python 3.13.
 
+### Billed cost and bandwidth
+
+`dph` covers the GPU and the disk while an instance exists; vast.ai bills bandwidth per GB on
+top, at each host's own price. P1's RTX 4090 run (2026-11-03) was billed $0.142 of GPU time and
+$0.608 of bandwidth, while the ledger, at dph x hours, said $0.19.
+
+- **After down**, `run-all` reads the instance's lines from vast.ai's invoices (`vastai show
+  invoices --only_charges --start_date <day it started> --raw`), sums them into GPU, storage,
+  download and upload, and appends a `cost` record to the ledger. Its last lines are the
+  ledger line and `billed: GPU $… + storage $… + bandwidth $… (… GB down, … GB up) = $…;
+  the dph estimate was $…`. The invoices can lag: it reads them `VASTGPU_INVOICE_TRIES` times
+  (2), `VASTGPU_INVOICE_WAIT_S` apart (60 s), once only after a signal, and otherwise says to
+  run `vastgpu ledger --reconcile` later. A failed read is a warning, never a failed run.
+- **`vastgpu ledger --reconcile`** reads the invoices again for the rentals closed in the last
+  `--days` days (14) and records each bill that is new or changed; the latest one counts.
+- **Before renting**, a stage can say how much traffic it expects (`expected_download_gb`,
+  `expected_upload_gb`). `offers` shows each host's `inet_down_cost` and `inet_up_cost`
+  ($/GB) and an estimate: `max_hours` x $/h plus the expected traffic at that host's prices.
+  `offers` and `--cheapest` rank by that estimate instead of $/h alone, and `up` prints the
+  bandwidth part next to the dph ceiling. `max_inet_down_cost` / `max_inet_up_cost` refuse
+  dearer hosts (in the search and on every offer). A paired stage's `--max-cost` adds both
+  sides' expected bandwidth to their dph ceilings.
+- **Not in the experiment logs yet.** runlog's manifest records the instance's `dph`, which the
+  GPU run knows. The bill exists only after the instance is gone, and runlog has no field for it
+  yet: `vastgpu ledger --json` is where a project cites it.
+
 ### Paired stages (`pair = { model = ..., runner = ... }`)
 
 Two vast.ai stages rented as one. Each side is an ordinary stage in the same file, with its own
@@ -386,10 +417,17 @@ On each side of a paired stage, also:
 
 `VASTGPU_HOME` (default `~/.vastgpu`):
 
-- `ledger.jsonl`: append-only `up` and `down` records (Pydantic, never rewritten). An `up`
+- `ledger.jsonl`: append-only records (Pydantic, never rewritten): `up` and `down` per rental,
+  `cost` (what vast.ai billed, read after down or by `--reconcile`) and `kaggle`. An `up`
   record holds the project, stage, instance and offer ids, the real $/h, the image, the GPU name
-  and count, the start time and the limits; its `down` holds the end time, hours, cost and why.
-  `vastgpu ledger --json` prints them validated; this is the rental provenance a GPU run cites.
+  and count, the start time and the limits; its `down` holds the end time, hours, cost at dph
+  and why. `vastgpu ledger --json` prints them validated; this is the rental provenance a GPU
+  run cites. Every project on this Mac shares the file and may run another vastgpu version
+  (0.7.0 crashed on a line 0.8.0 wrote, over its new `pair` field). So since 0.10.0 each line
+  carries the version that wrote it (`vastgpu`), a field a reader does not know is kept, and a
+  record kind it does not know is kept and left out of the sums. Only a line that is not JSON,
+  or lacks a field every version writes, is an error. Versions before 0.10.0 refuse any
+  unknown field, so run every project's vastgpu at 0.10.0 or later.
 - `instances/<label>.json`: the current instance for a project+stage.
 - `logs/<label>-<instance>-<time>.log`: `run` output.
 - `known_hosts/<instance>`: one ssh known_hosts file per instance (vast.ai reuses host:port pairs).
@@ -452,6 +490,17 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
   more (`SEARCH_CUDA_FLOOR`), and otherwise checks each offer's CUDA itself, as it always does;
   `offers` says so.
 
+- **Invoice lines** (`vastai show invoices --only_charges --raw`, a read-only call on
+  2026-11-03). One row per instance per UTC day and kind, with numbers as strings:
+  `"Instance <id> GPU  charge:    hours * $/hr"`, `"... storage charge: hours * $/hr"`,
+  `"... download charge"` and `"... upload charge"` (quantity in GB, rate in $/GB), each with
+  `instance_id`. For the RTX 4090 run above they summed to $0.937 (GPU $0.710 at $0.3491/h,
+  storage $0.091 at $0.0444/h, 3.45 GB down at $0.039/GB, 0.01 GB up), against $0.79 at the
+  instance's dph ($0.3935/h, the GPU and storage rates together). Storage ran 0.011 h longer
+  than the GPU. The rows were there within the hour; whether they can still change later is not
+  known, hence `--reconcile`. The command is deprecated in favour of `show invoices-v1`, whose
+  rows nest; vastgpu pins 1.10.0, where it works.
+
 ### Could not confirm
 
 - **Digest image refs.** `create instance --image` passes the string through untouched
@@ -498,8 +547,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 91 unit,
-  99 integration, 5 e2e, 4 live, 28 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 99 unit,
+  105 integration, 5 e2e, 4 live, 29 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

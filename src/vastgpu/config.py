@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     # virtual-machines page, which gives no figures), so vm stages wait twice as long.
     vm_boot_timeout_s: float = Field(default=2400.0, gt=0)
     vm_arm_timeout_s: float = Field(default=1800.0, gt=0)
+    # After down, run-all reads the instance's billed cost from vast.ai's invoices this many
+    # times, this far apart, until it is there; `ledger --reconcile` reads it again later.
+    invoice_tries: int = Field(default=2, ge=1)
+    invoice_wait_s: float = Field(default=60.0, ge=0)
     # Kaggle stages. The owner's Kaggle username names the private dataset and kernel; it is
     # not a secret, and vastgpu never reads ~/.kaggle for it.
     kaggle_user: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")

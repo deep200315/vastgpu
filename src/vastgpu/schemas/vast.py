@@ -33,6 +33,10 @@ class Offer(BaseModel):
     geolocation: str | None = None
     # "is the machine a VM instance" (offers.py:123): it can run a vastai/kvm image as a VM.
     vms_enabled: bool | None = None
+    # Bandwidth, $ per GB, billed on top of dph (the invoices' "download charge" and "upload
+    # charge" lines; a real RTX 4090 run, 2026-11-03, paid $0.135 for 3.45 GB down).
+    inet_down_cost: float | None = Field(default=None, ge=0)
+    inet_up_cost: float | None = Field(default=None, ge=0)
 
 
 class Instance(BaseModel):
@@ -70,3 +74,23 @@ class DestroyResult(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
     success: Literal[True]
+
+
+class InvoiceLine(BaseModel):
+    """One row of `vastai show invoices --only_charges --raw` (vastai 1.10.0 billing.py:298-337
+    returns the API's `invoices` rows as they are; columns in display.py:334-341, plus
+    `instance_id`). Seen in a read-only call on 2026-11-03: the numbers are strings, and each
+    instance has one line per UTC day and kind, described as "Instance <id> GPU  charge: hours
+    * $/hr", "... storage charge: hours * $/hr", "... download charge" (GB x $/GB) and "...
+    upload charge". The command is deprecated in favour of `show invoices-v1`, whose rows
+    nest; vastgpu pins 1.10.0, where it works."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)  # not strict: numbers are strings
+
+    instance_id: int | None = None
+    type: str  # "charge" or "payment"
+    description: str
+    quantity: float
+    rate: float | None = None
+    amount: float
+    timestamp: float  # the start of the UTC day the line covers

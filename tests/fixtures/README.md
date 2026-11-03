@@ -37,6 +37,8 @@ and change its provenance to `recorded <date>`.
 | `synthetic_instance_no_price.json` | `show instance --raw` | no price, refused | synthetic |
 | `synthetic_instance_gone.json` | `show instance --raw` after destroy | `{"instances": null}`, read as gone | synthetic |
 | `synthetic_show_instances.json` | `show instances --raw` | a flat JSON list (`instances.py:1060-1063`) | synthetic |
+| `synthetic_invoices.json` | `show invoices --only_charges --raw` | the shape of a real answer seen in a read-only call on 2026-11-03 (strings for numbers; per-instance GPU, storage, download and upload lines per UTC day), with made-up amounts, plus another instance's line and a payment | synthetic |
+| `synthetic_invoices_empty.json` | `show invoices --only_charges --raw` | an empty JSON list: nothing billed yet | synthetic |
 | `synthetic_error_401.json` | any call, bad key | `cli/main.py:54-64`: `{"error": true, ...}` on stderr, exit 0 | synthetic |
 | `synthetic_error_offer_gone.json` | `create instance` on an offer that is gone | an HTTP 400 error object in the shape of `cli/main.py:54-64`; the message is invented (vast.ai's wording for a gone offer is not documented) | synthetic |
 | `synthetic_offers_three.json` | `search offers --raw` | three offers: the cheapest too small (40 GB), then two that fit | synthetic |

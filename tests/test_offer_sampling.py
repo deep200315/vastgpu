@@ -74,7 +74,8 @@ def test_cheapest_moves_on_when_vast_ai_refuses_an_offer(fake: Fake) -> None:
     assert result.exit_code == 0, result.output
     assert [c[2] for c in fake.calls_named("create", "instance")] == ["1001", "1002"]
     assert "vast.ai refused offer 1001" in result.output
-    (up, down) = fake.ledger_lines()
+    (up, down, cost) = fake.ledger_lines()
+    assert cost["kind"] == "cost"
     assert up["offer_id"] == 1002
     assert down["kind"] == "down"
 

@@ -1,0 +1,11 @@
+[
+  {"instance_id": 7835610, "type": "charge", "description": "Instance 7835610 GPU  charge:    hours * $/hr", "quantity": "1.500", "rate": "2.0000", "amount": "3.000", "timestamp": 1793664000},
+  {"instance_id": 7835610, "type": "charge", "description": "Instance 7835610 storage charge: hours * $/hr", "quantity": "1.510", "rate": "0.1000", "amount": "0.151", "timestamp": 1793664000},
+  {"instance_id": 7835610, "type": "charge", "description": "Instance 7835610 download charge", "quantity": "20.000", "rate": "0.020", "amount": "0.400", "timestamp": 1793664000},
+  {"instance_id": 7835610, "type": "charge", "description": "Instance 7835610 upload charge", "quantity": "0.500", "rate": "0.020", "amount": "0.010", "timestamp": 1793664000},
+  {"instance_id": 7835611, "type": "charge", "description": "Instance 7835611 GPU  charge:    hours * $/hr", "quantity": "1.500", "rate": "0.8000", "amount": "1.200", "timestamp": 1793664000},
+  {"instance_id": 7835611, "type": "charge", "description": "Instance 7835611 storage charge: hours * $/hr", "quantity": "1.510", "rate": "0.1000", "amount": "0.151", "timestamp": 1793664000},
+  {"instance_id": 7835611, "type": "charge", "description": "Instance 7835611 download charge", "quantity": "5.000", "rate": "0.010", "amount": "0.050", "timestamp": 1793664000},
+  {"instance_id": 7700001, "type": "charge", "description": "Instance 7700001 GPU  charge:    hours * $/hr", "quantity": "2.000", "rate": "0.5000", "amount": "1.000", "timestamp": 1793577600},
+  {"instance_id": null, "type": "payment", "description": "Stripe payment", "quantity": "1", "rate": null, "amount": "-10.000", "timestamp": 1793577600}
+]

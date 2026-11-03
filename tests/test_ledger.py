@@ -2,12 +2,14 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from tests.conftest import Fake
 from vastgpu.core.store import Store, summarize
-from vastgpu.schemas.records import DownRecord, InstanceState, UpRecord
+from vastgpu.core.vastai import VastgpuError
+from vastgpu.schemas.records import WRITER, DownRecord, InstanceState, UpRecord
 
 T0 = datetime(2026, 11, 3, 10, 0, tzinfo=UTC)
 
@@ -82,7 +84,7 @@ def test_ledger_is_append_only(fake: Fake) -> None:
     first = (fake.home / "ledger.jsonl").read_text()
     store.append(recs[1])
     assert (fake.home / "ledger.jsonl").read_text().startswith(first)
-    assert store.records() == recs[:2]
+    assert store.records() == [r.model_copy(update={"vastgpu": WRITER}) for r in recs[:2]]
 
 
 @pytest.mark.integration
@@ -118,3 +120,84 @@ def test_corrupt_ledger_is_an_error(fake: Fake) -> None:
     result = fake.invoke("ledger")
     assert result.exit_code == 1
     assert "line 1 is corrupt" in result.output
+
+
+MIXED = [
+    # Written by 0.7.0: no version, no pair.
+    {"kind": "up", "label": "p1-bench", "project": "p1", "stage": "bench", "project_dir": "/p1",
+     "instance_id": 11, "offer_id": 1, "dph": 0.39, "started_at": "2026-11-03T10:00:00Z",
+     "max_hours": 3.0, "max_dph": 0.45, "image": "img:1", "gpu_name": "RTX 4090",
+     "num_gpus": 1, "vm": False},
+    {"kind": "down", "label": "p1-bench", "instance_id": 11, "dph": 0.39,
+     "started_at": "2026-11-03T10:00:00Z", "ended_at": "2026-11-03T10:30:00Z", "hours": 0.5,
+     "cost": 0.195, "reason": "run-all (exit 0)"},
+    # Written by 0.8.0: `pair`, which 0.7.0 refused (extra_forbidden), and no version.
+    {"kind": "up", "label": "e-runner", "project": "e", "stage": "runner", "project_dir": "/e",
+     "instance_id": 12, "offer_id": 2, "dph": 0.7, "started_at": "2026-11-03T11:00:00Z",
+     "max_hours": 4.0, "max_dph": 0.75, "vm": True, "pair": "e-pair"},
+    {"kind": "down", "label": "e-runner", "instance_id": 12, "dph": 0.7,
+     "started_at": "2026-11-03T11:00:00Z", "ended_at": "2026-11-03T12:00:00Z", "hours": 1.0,
+     "cost": 0.7, "reason": "run-all (exit 1)"},
+    # From a newer vastgpu: a field and a record kind this version does not know.
+    {"kind": "up", "vastgpu": "0.12.0", "zone": "eu-1", "label": "p3-asr", "project": "p3",
+     "stage": "asr", "project_dir": "/p3", "instance_id": 13, "offer_id": 3, "dph": 1.0,
+     "started_at": "2026-11-03T12:00:00Z", "max_hours": 1.0, "max_dph": 1.1},
+    {"kind": "refund", "vastgpu": "0.12.0", "instance_id": 13, "amount": 0.5},
+    # A billed cost, read after down.
+    {"kind": "cost", "vastgpu": "0.10.0", "label": "p1-bench", "instance_id": 11,
+     "fetched_at": "2026-11-03T10:31:00Z",
+     "billed": {"gpu_usd": 0.142, "storage_usd": 0.021, "download_usd": 0.6, "upload_usd": 0.008,
+                "download_gb": 15.4, "upload_gb": 0.2, "lines": 4}},
+]  # fmt: skip
+
+
+@pytest.mark.integration
+def test_a_ledger_written_by_several_versions_reads_and_sums(fake: Fake) -> None:
+    """0.7.0 crashed on 0.8.0's `pair` field; every version from 0.10.0 on keeps what it does
+    not know, and leaves record kinds it does not know out of the sums."""
+    fake.home.mkdir(parents=True, exist_ok=True)
+    (fake.home / "ledger.jsonl").write_text("".join(json.dumps(r) + "\n" for r in MIXED))
+    records = Store(fake.home).records()
+    assert [r.kind for r in records] == ["up", "down", "up", "down", "up", "refund", "cost"]
+    assert records[4].model_dump()["zone"] == "eu-1"  # kept, and written back if rewritten
+    assert isinstance(records[0], UpRecord)
+    assert records[0].vastgpu is None  # lines from before 0.10.0 carry no version
+    summary = summarize(records, T0 + timedelta(hours=4))
+    by_id = {r.instance_id: r for r in summary.rentals}
+    assert set(by_id) == {11, 12, 13}
+    assert by_id[11].billed is not None
+    assert by_id[11].billed.total_usd == pytest.approx(0.771)
+    assert (by_id[12].pair, by_id[12].billed, by_id[13].open) == ("e-pair", None, True)
+    assert summary.billed_count == 1
+    assert summary.billed_total == pytest.approx(0.771)
+    shown = fake.invoke("ledger")
+    assert shown.exit_code == 0, shown.output
+    assert "billed (bandwidth and storage included): 1 of 2 closed rental(s)" in shown.output
+
+
+@pytest.mark.unit
+def test_new_lines_carry_the_writer_version_and_corrupt_lines_still_fail(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.append(up(state(1, 2.4, T0)))
+    line = json.loads(store.ledger_path.read_text())
+    assert line["vastgpu"] == WRITER
+    with store.ledger_path.open("a") as f:
+        f.write("{not json\n")
+    with pytest.raises(VastgpuError, match="line 2 is corrupt"):
+        store.records()
+    store.ledger_path.write_text(json.dumps({"kind": "up", "label": "x"}) + "\n")
+    with pytest.raises(VastgpuError, match="line 1 is corrupt"):  # a field every version writes
+        store.records()
+
+
+@pytest.mark.unit
+def test_a_state_file_keeps_fields_this_version_does_not_know(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.ensure()
+    data = state(1, 2.4, T0).model_dump(mode="json") | {"future": {"x": 1}}
+    store.state_path("p2-kernels").write_text(json.dumps(data))
+    read = store.read_state("p2-kernels")
+    assert read is not None
+    store.write_state(read.model_copy(update={"git_commit": "abc"}))
+    written = json.loads(store.state_path("p2-kernels").read_text())
+    assert (written["future"], written["git_commit"]) == ({"x": 1}, "abc")

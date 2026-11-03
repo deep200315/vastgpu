@@ -86,6 +86,12 @@ def stage_query(stage: Stage, gpu_name: str | None) -> str:
         f"disk_space>={stage.disk_gb}",
         *([f"cuda_vers>={_num(stage.min_cuda)}"] if stage.min_cuda >= SEARCH_CUDA_FLOOR else []),
         *([] if stage.vm is None else [f"vms_enabled={str(stage.vm).lower()}"]),
+        *(
+            []
+            if stage.max_inet_down_cost is None
+            else [f"inet_down_cost<={stage.max_inet_down_cost:g}"]
+        ),
+        *([] if stage.max_inet_up_cost is None else [f"inet_up_cost<={stage.max_inet_up_cost:g}"]),
         *stage.extra_query,
     ]
     return " ".join(terms)
@@ -110,9 +116,28 @@ def offer_problems(stage: Stage, offer: Offer, max_dph: float | None) -> list[st
         problems.append("the machine does not run VMs (vms_enabled is not true)")
     if stage.vm is False and offer.vms_enabled is True:
         problems.append("the machine is set up for VMs and the stage says vm = false")
+    for name, cap, price in (
+        ("download", stage.max_inet_down_cost, offer.inet_down_cost),
+        ("upload", stage.max_inet_up_cost, offer.inet_up_cost),
+    ):
+        if cap is not None and (price is None or price > cap):
+            shown = "no price" if price is None else f"${price:.4f}/GB"
+            problems.append(f"{name} bandwidth {shown} is above the stage's ${cap:g}/GB cap")
     if max_dph is not None and offer.dph > max_dph:
         problems.append(f"${offer.dph:.4f}/h is above --max-dph ${max_dph:.4f}/h")
     return problems
+
+
+def bandwidth_usd(stage: Stage, offer: Offer) -> float:
+    """The stage's expected traffic at the host's prices (0 where the offer gives none)."""
+    return (offer.inet_down_cost or 0.0) * stage.expected_download_gb + (
+        offer.inet_up_cost or 0.0
+    ) * stage.expected_upload_gb
+
+
+def estimate_usd(stage: Stage, offer: Offer, hours: float) -> float:
+    """What renting the offer for `hours` should cost: dph (GPU and disk) plus bandwidth."""
+    return offer.dph * hours + bandwidth_usd(stage, offer)
 
 
 def fill_env(stage: Stage | KaggleStage, values: dict[str, str]) -> dict[str, str]:

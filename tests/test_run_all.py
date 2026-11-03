@@ -16,6 +16,11 @@ from vastgpu.core.store import Store
 VASTGPU = Path(sys.executable).with_name("vastgpu")
 RUN_ALL = ("run-all", "--stage", "kernels", "--offer", "1001", "--max-dph", "2.5")
 DESTROY = ["destroy", "instance", str(INSTANCE_ID), "-y", "--raw"]
+# What the fake invoices bill instance 7835610 (tests/fixtures/synthetic_invoices.json).
+BILLED = (
+    "p2-kernels: billed: GPU $3.000 + storage $0.151 + bandwidth $0.410 "
+    "(20.00 GB down, 0.50 GB up) = $3.56"
+)
 
 
 @pytest.mark.integration
@@ -30,7 +35,11 @@ def test_happy_path(fake: Fake) -> None:
     assert sum("tar -cf - --" in r for r in remote) == 2  # two results paths
     assert fake.calls_named("destroy") == [DESTROY]
     assert not fake.state_file().exists()
-    assert result.output.strip().splitlines()[-1].startswith("ledger: p2-kernels instance 7835610")
+    *_, ledger, billed = result.output.strip().splitlines()
+    assert ledger.startswith("ledger: p2-kernels instance 7835610")
+    # What vast.ai billed, bandwidth and storage included, and recorded in the ledger.
+    assert billed.startswith(BILLED)
+    assert [r["kind"] for r in fake.ledger_lines()] == ["up", "down", "cost"]
 
 
 @pytest.mark.integration
@@ -42,7 +51,7 @@ def test_failed_run_still_pulls_and_destroys(fake: Fake, monkeypatch: pytest.Mon
     assert len(pulls) == 2
     assert fake.calls_named("destroy") == [DESTROY]
     assert not fake.state_file().exists()
-    assert [r["kind"] for r in fake.ledger_lines()] == ["up", "down"]
+    assert [r["kind"] for r in fake.ledger_lines()] == ["up", "down", "cost"]
     assert fake.ledger_lines()[1]["reason"] == "run-all (exit 3)"
 
 
@@ -93,6 +102,7 @@ def _running(fake: Fake, *args: str, **env: str) -> Iterator[subprocess.Popen[st
             **os.environ,
             **fake.env,
             "VASTGPU_POLL_SECONDS": "0",
+            "VASTGPU_INVOICE_WAIT_S": "0",
             "FAKE_SSH_PIDFILE": str(pidfile),
             **env,
         },
@@ -130,8 +140,8 @@ def test_installed_command_runs_the_whole_lifecycle(fake: Fake) -> None:
     assert proc.returncode == 0, output
     assert "remote: run done" in output
     assert fake.calls_named("destroy") == [DESTROY]
-    assert [r["kind"] for r in fake.ledger_lines()] == ["up", "down"]
-    assert output.strip().splitlines()[-1].startswith("ledger: p2-kernels instance 7835610")
+    assert [r["kind"] for r in fake.ledger_lines()] == ["up", "down", "cost"]
+    assert output.strip().splitlines()[-1].startswith(BILLED)
 
 
 @pytest.mark.e2e
@@ -155,8 +165,8 @@ def test_signal_mid_run_destroys(fake: Fake, sig: signal.Signals) -> None:
     assert fake.calls_named("destroy") == [DESTROY]
     assert [c for c in fake.ssh_calls() if "tar -cf - --" in c[-1]] == []  # no pull
     assert not fake.state_file().exists()
-    assert [r.kind for r in Store(fake.home).records()] == ["up", "down"]  # schema-valid
-    assert output.strip().splitlines()[-1].startswith("ledger: p2-kernels instance 7835610")
+    assert [r.kind for r in Store(fake.home).records()] == ["up", "down", "cost"]  # all valid
+    assert output.strip().splitlines()[-1].startswith(BILLED)  # read once, no waiting
 
 
 @pytest.mark.e2e

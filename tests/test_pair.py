@@ -404,3 +404,18 @@ def test_a_signal_mid_run_destroys_both(pair: Fake) -> None:
     assert json.loads((pair.home / "ledger.jsonl").read_text().splitlines()[0])["pair"] == (
         "p2-tbench"
     )
+
+
+@pytest.mark.integration
+def test_the_cost_cap_counts_expected_bandwidth(pair: Fake) -> None:
+    pair.write_toml(
+        PAIR_TOML.replace(
+            'run = "bash gpu/serve.sh"', 'run = "bash gpu/serve.sh"\nexpected_download_gb = 100'
+        )
+    )
+    # $3.75 + $1.50 of dph ceilings, plus 100 GB at the model offer's $0.004/GB.
+    capped = pair.invoke(*RUN_ALL[:-1], "5.5", "--yes")
+    assert capped.exit_code == 1
+    assert "+ about $0.40 expected bandwidth = $5.65, --max-cost $5.50" in capped.output
+    assert "could cost up to $5.65, above --max-cost $5.50" in capped.output
+    assert pair.calls_named("create") == []

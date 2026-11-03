@@ -9,11 +9,12 @@ from typing import Annotated, NoReturn
 import typer
 
 from vastgpu.config import Settings
-from vastgpu.core import kaggle, kaggle_run, pair, rental, vastai, watchdog
+from vastgpu.core import billing, kaggle, kaggle_run, pair, rental, vastai, watchdog
 from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.project import (
     CONFIG_PATH,
     SEARCH_CUDA_FLOOR,
+    estimate_usd,
     get_any_stage,
     load_project,
 )
@@ -215,17 +216,29 @@ def _print_offers(c: Ctx, stage: str, limit: int) -> None:
     if not found:
         typer.echo("no offers match this stage right now")
         return
-    header = f"{'id':>10}  {'gpu':<16} {'n':>2}  {'$/h':>8}  {'rel':>6}  {'CUDA':>5}  {'VM':>3}"
+    chosen = c.stage(stage)
+    header = (
+        f"{'id':>10}  {'gpu':<16} {'n':>2}  {'$/h':>8}  {'rel':>6}  {'CUDA':>5}  {'VM':>3}  "
+        f"{'$/GB dn':>8}  {'$/GB up':>8}  {'est. $':>7}"
+    )
     typer.echo(f"{header}  location")
     for o in found:
         rel = f"{o.reliability:.4f}" if o.reliability is not None else "?"
         vm = {True: "yes", False: "no", None: "?"}[o.vms_enabled]
+        down = "?" if o.inet_down_cost is None else f"{o.inet_down_cost:.4f}"
+        upload = "?" if o.inet_up_cost is None else f"{o.inet_up_cost:.4f}"
+        estimate = estimate_usd(chosen, o, chosen.max_hours)
         typer.echo(
             f"{o.id:>10}  {o.gpu_name:<16} {o.num_gpus:>2}  {o.dph:>8.4f}  {rel:>6}  "
-            f"{o.cuda:>5g}  {vm:>3}  {o.geolocation or '?'}"
+            f"{o.cuda:>5g}  {vm:>3}  {down:>8}  {upload:>8}  {estimate:>7.2f}  "
+            f"{o.geolocation or '?'}"
         )
-    chosen = c.stage(stage)
-    typer.echo(f"($/h is dph_total priced with the stage's {chosen.disk_gb} GB disk)")
+    typer.echo(
+        f"($/h is dph_total priced with the stage's {chosen.disk_gb} GB disk; bandwidth is "
+        f"billed per GB on top. est. $ is {chosen.max_hours:g} h at $/h plus the stage's "
+        f"expected {chosen.expected_download_gb:g} GB down and {chosen.expected_upload_gb:g} GB "
+        f"up; offers are sorted by it, as --cheapest picks)"
+    )
     if chosen.vm is True:
         typer.echo("(vm stage: only machines with vms_enabled=true; VMs boot more slowly)")
     elif chosen.vm is False:
@@ -363,10 +376,33 @@ def run_all(
 @app.command()
 def ledger(
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
+    reconcile: Annotated[
+        bool,
+        typer.Option(
+            "--reconcile",
+            help="First read the billed cost (bandwidth and storage included) of rentals "
+            "closed in the last --days days from vast.ai's invoices, and record what changed.",
+        ),
+    ] = False,
+    days: Annotated[float, typer.Option("--days", min=0.01)] = 14.0,
 ) -> None:
-    """Every rental with its real price, hours and cost. Open rentals are flagged."""
+    """Every rental with its real price, hours and cost, and what vast.ai billed once read.
+    Open rentals are flagged."""
     settings = Settings()
     store = Store(settings.home)
+    if reconcile:
+        rows, problem = _guard(lambda: billing.reconcile(store, CLOCK, days))
+        if problem:
+            fail(f"could not read vast.ai's invoices: {problem}")
+        for down, billed, recorded in rows:
+            if billed is None:
+                typer.echo(f"{down.label} {down.instance_id}: not in the invoices yet")
+            else:
+                note = "recorded" if recorded else "unchanged"
+                typer.echo(
+                    f"{down.label} {down.instance_id}: {billing.describe(billed, down.cost)} "
+                    f"({note})"
+                )
     summary = _guard(
         lambda: summarize(store.records(), CLOCK.now(), settings.kaggle_weekly_gpu_hours)
     )
@@ -375,18 +411,32 @@ def ledger(
     else:
         typer.echo(
             f"{'start (UTC)':<16}  {'end (UTC)':<16}  {'label':<24} {'instance':>9} "
-            f"{'offer':>9} {'$/h':>8} {'hours':>7} {'cost':>8}"
+            f"{'offer':>9} {'$/h':>8} {'hours':>7} {'cost':>8} {'billed':>8} {'bandw.':>7}"
         )
         for r in summary.rentals:
             end = f"{r.ended_at:%Y-%m-%d %H:%M}" if r.ended_at else "OPEN"
+            money = (
+                f"{r.billed.total_usd:>8.2f} {r.billed.bandwidth_usd:>7.2f}"
+                if r.billed
+                else (f"{'-':>8} {'-':>7}")
+            )
             typer.echo(
                 f"{r.started_at:%Y-%m-%d %H:%M}  {end:<16}  {r.label:<24} {r.instance_id:>9} "
-                f"{r.offer_id:>9} {r.dph:>8.4f} {r.hours:>7.3f} {r.cost:>8.2f}"
+                f"{r.offer_id:>9} {r.dph:>8.4f} {r.hours:>7.3f} {r.cost:>8.2f} {money}"
             )
         closed = len(summary.rentals) - summary.open_count
         typer.echo(
             f"total: {closed} closed rental(s), {summary.closed_hours:.3f} h, "
-            f"${summary.closed_cost:.2f}"
+            f"${summary.closed_cost:.2f} at dph (GPU and disk only)"
+        )
+        typer.echo(
+            f"billed (bandwidth and storage included): {summary.billed_count} of {closed} "
+            f"closed rental(s) read from vast.ai's invoices, ${summary.billed_total:.2f}"
+            + (
+                ""
+                if summary.billed_count == closed
+                else "; `vastgpu ledger --reconcile` reads the rest"
+            )
         )
         if summary.kaggle_runs:
             typer.echo("")

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vastgpu.core import remote, rental, vastai
-from vastgpu.core.project import get_pair
+from vastgpu.core.project import bandwidth_usd, get_pair
 from vastgpu.core.rental import (
     ArmError,
     Ctx,
@@ -40,10 +40,10 @@ from vastgpu.core.rental import (
     create,
     final_down,
     guarded_signals,
-    last_down,
     plan_up,
     pull_after_run,
     push,
+    report_costs,
     run,
     save_diagnostics,
     say,
@@ -52,7 +52,7 @@ from vastgpu.core.rental import (
 )
 from vastgpu.core.vastai import VastgpuError
 from vastgpu.schemas.project import PairStage, Stage
-from vastgpu.schemas.records import InstanceState
+from vastgpu.schemas.records import CostRecord, DownRecord, InstanceState
 
 # On the runner (and the model box, for authorized_keys), under the ssh user's home.
 REMOTE_DIR = "$HOME/.vastgpu-pair"
@@ -136,11 +136,17 @@ def plan_pair(
     say(f"runner side ({s.runner.name}):")
     runner = plan_up(ctx, s.runner.name, None, runner_max_dph, max_hours, cheapest=True)
     ceilings = [p.max_dph * p.hours for p in (model, runner)]
-    total = sum(ceilings)
+    # Bandwidth comes on top of dph; priced at the chosen offers' rates for the traffic each
+    # stage expects (an estimate: no watchdog bounds it).
+    traffic = sum(
+        bandwidth_usd(p.stage, offer) for p in (model, runner) if (offer := p.candidates[0][1])
+    )
+    total = sum(ceilings) + traffic
     say(
         f"pair cost ceiling: ${ceilings[0]:.2f} (model, ${model.max_dph:.4f}/h x "
         f"{model.hours:g} h) + ${ceilings[1]:.2f} (runner, ${runner.max_dph:.4f}/h x "
-        f"{runner.hours:g} h) = ${total:.2f}, --max-cost ${max_cost:.2f}"
+        f"{runner.hours:g} h) + about ${traffic:.2f} expected bandwidth = ${total:.2f}, "
+        f"--max-cost ${max_cost:.2f}"
     )
     if total > max_cost + 1e-9:
         raise VastgpuError(
@@ -292,10 +298,22 @@ def run_all(
             hold()
             for side in (s.runner, s.model):
                 code = final_down(ctx, side.name, ctx.label(side.name), code)
-    # Each side's ledger line was printed as it went down; the pair's total closes the run.
-    records = [last_down(ctx, ctx.label(side.name), began) for side in (s.model, s.runner)]
-    say(f"pair {label}: ${sum(r.cost for r in records if r is not None):.2f} in all")
+    labels = [ctx.label(side.name) for side in (s.model, s.runner)]
+    downs = report_costs(ctx, labels, began, wait=code != 130)
+    at_dph = sum(d.cost for d in downs)
+    say(f"pair {label}: ${at_dph:.2f} at dph; billed: {_billed_total(ctx, downs)}")
     return code
+
+
+def _billed_total(ctx: Ctx, downs: list[DownRecord]) -> str:
+    try:
+        records = ctx.store.records()
+    except VastgpuError:
+        return "unknown"
+    billed = {r.instance_id: r.billed for r in records if isinstance(r, CostRecord)}
+    if not downs or any(d.instance_id not in billed for d in downs):
+        return "not all in the invoices yet (`vastgpu ledger --reconcile` later)"
+    return f"${sum(billed[d.instance_id].total_usd for d in downs):.2f}"
 
 
 def down(ctx: Ctx, stage_name: str) -> None:

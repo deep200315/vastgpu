@@ -22,7 +22,8 @@ def test_refuses_without_yes_and_shows_estimate(fake: Fake) -> None:
     assert result.exit_code == 1
     assert "refusing to rent without --yes" in result.output
     assert "$2.1000/h x 2 h = $4.20" in result.output
-    assert "the most this rental can cost before the watchdog" in result.output
+    assert "the most this rental can cost in GPU and disk time before the watchdog" in result.output
+    assert "bandwidth, billed on top: $0.0040/GB down, $0.0060/GB up" in result.output
     assert fake.calls_named("create") == []
     assert not fake.state_file().exists()
 

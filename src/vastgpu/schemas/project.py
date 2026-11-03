@@ -28,6 +28,8 @@ RESERVED_QUERY_FIELDS = {
     "cuda_vers",
     "cuda_max_good",
     "vms_enabled",
+    "inet_down_cost",
+    "inet_up_cost",
 }
 # "All VM templates must use one of these images": docker.io/vastai/kvm:<tag>
 # (docs.vast.ai/documentation/instances/virtual-machines, read 2026-11-03).
@@ -151,6 +153,15 @@ class Stage(_StageChecks):
     # the only way in). false: a container on a machine that is not set up for VMs (searches
     # add vms_enabled=false). Unset: either kind of machine.
     vm: bool | None = None
+    # Bandwidth is billed per GB on top of dph, at each host's own price (inet_down_cost /
+    # inet_up_cost in offers): a real RTX 4090 run paid $0.61 in bandwidth against $0.14 of GPU
+    # time. What the stage expects to move (images, wheels, models in; results out) prices it
+    # into each offer's estimate, which `--cheapest` ranks by; a cap ($ per GB) refuses dearer
+    # hosts outright.
+    expected_download_gb: Annotated[float, Field(ge=0)] = 0.0
+    expected_upload_gb: Annotated[float, Field(ge=0)] = 0.0
+    max_inet_down_cost: PositiveFloat | None = None
+    max_inet_up_cost: PositiveFloat | None = None
 
     @field_validator("gpu_names")
     @classmethod

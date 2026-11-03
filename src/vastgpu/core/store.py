@@ -1,5 +1,6 @@
 """vastgpu's home: the append-only ledger, per-label state files, logs."""
 
+import json
 import os
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -10,17 +11,21 @@ from pydantic import ValidationError
 from vastgpu.core.vastai import VastgpuError
 from vastgpu.schemas.project import CPU_SHAPE
 from vastgpu.schemas.records import (
-    LEDGER_RECORD,
+    WRITER,
+    CostRecord,
     DownRecord,
     InstanceState,
     KaggleRecord,
     KaggleRunState,
+    LedgerRecord,
     LedgerSummary,
     Rental,
     UpRecord,
+    Versioned,
+    parse_record,
 )
 
-Record = UpRecord | DownRecord | KaggleRecord
+Record = LedgerRecord
 
 
 class Store:
@@ -92,6 +97,8 @@ class Store:
 
     def append(self, record: Record) -> None:
         self.ensure()
+        if isinstance(record, Versioned):
+            record = record.model_copy(update={"vastgpu": WRITER})
         with self.ledger_path.open("a") as f:
             f.write(record.model_dump_json() + "\n")
             f.flush()
@@ -105,8 +112,13 @@ class Store:
             if not line.strip():
                 continue
             try:
-                out.append(LEDGER_RECORD.validate_json(line))
-            except ValidationError as e:
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    raise ValueError("not a JSON object")
+                out.append(parse_record(data))
+            except (ValueError, ValidationError) as e:
+                # Unknown fields and kinds are fine (another vastgpu version wrote them); a line
+                # that is not a record at all, or lacks a field every version writes, is not.
                 raise VastgpuError(f"{self.ledger_path} line {n} is corrupt:\n{e}") from None
         return out
 
@@ -115,6 +127,7 @@ def summarize(
     records: Sequence[Record], now: datetime, kaggle_weekly_quota_hours: float = 30.0
 ) -> LedgerSummary:
     downs = {r.instance_id: r for r in records if isinstance(r, DownRecord)}
+    billed = {r.instance_id: r.billed for r in records if isinstance(r, CostRecord)}  # last wins
     rentals = []
     for up in (r for r in records if isinstance(r, UpRecord)):
         down = downs.get(up.instance_id)
@@ -137,6 +150,7 @@ def summarize(
                 cost=cost,
                 open=down is None,
                 pair=up.pair,
+                billed=billed.get(up.instance_id),
             )
         )
     closed = [r for r in rentals if not r.open]
@@ -154,4 +168,6 @@ def summarize(
             r.hours for r in kaggle if r.ended_at >= week_ago and r.machine_shape != CPU_SHAPE
         ),
         kaggle_weekly_quota_hours=kaggle_weekly_quota_hours,
+        billed_count=sum(r.billed is not None for r in closed),
+        billed_total=sum(r.billed.total_usd for r in closed if r.billed is not None),
     )
