@@ -202,6 +202,12 @@ KAGGLE_GPU_SHAPES = (
 )
 
 
+# kernel-metadata.json's dataset_sources ("username/dataset-slug") and kernel_sources
+# ("username/kernel-slug"), kaggle-cli docs/kernels_metadata.md.
+KAGGLE_REF = re.compile(r"^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$")
+CPU_SHAPE = "cpu"
+
+
 class KaggleStage(_StageChecks):
     """A stage run as a private Kaggle script kernel (`backend = "kaggle"`), free within the
     account's weekly GPU quota. The code goes up as a private dataset."""
@@ -211,7 +217,9 @@ class KaggleStage(_StageChecks):
     name: str
     description: str = Field(min_length=1)
     backend: Literal["kaggle"]
-    machine_shape: Literal[KAGGLE_GPU_SHAPES]  # type: ignore[valid-type]
+    # A GPU shape, or "cpu" for a CPU-only session (enable_gpu false, no shape), which spends
+    # no GPU quota: for data preparation.
+    machine_shape: Literal[KAGGLE_GPU_SHAPES + (CPU_SHAPE,)]  # type: ignore[valid-type]
     # Stated explicitly: kaggle-cli's code defaults it to true, its docs say false. Installing
     # a project with uv needs it.
     enable_internet: bool
@@ -222,6 +230,25 @@ class KaggleStage(_StageChecks):
     env: dict[str, str] = Field(default_factory=dict)
     # Run locally in the project dir after a successful pull, e.g. a runlog import or check.
     after_pull: str | None = None
+    # More inputs mounted under /kaggle/input next to the code: datasets ("owner/slug", e.g.
+    # audio prepared once in a CPU session) and earlier kernels' output ("owner/kernel-slug",
+    # e.g. a checkpoint to resume from; a stage's kernel is owner/vastgpu-<project>-<stage>).
+    datasets: list[str] = Field(default_factory=list)
+    kernel_sources: list[str] = Field(default_factory=list)
+
+    @field_validator("datasets", "kernel_sources")
+    @classmethod
+    def _refs(cls, v: list[str]) -> list[str]:
+        for ref in v:
+            if not KAGGLE_REF.match(ref):
+                raise ValueError(f"{ref!r} must be owner/slug")
+        if len(set(v)) != len(v):
+            raise ValueError(f"duplicates in {v}")
+        return v
+
+    @property
+    def gpu(self) -> bool:
+        return bool(self.machine_shape != CPU_SHAPE)
 
 
 AnyStage = Annotated[Stage | KaggleStage, Field(discriminator="backend")]

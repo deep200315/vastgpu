@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from vastgpu.core.vastai import VastgpuError
+from vastgpu.schemas.project import CPU_SHAPE
 from vastgpu.schemas.records import (
     LEDGER_RECORD,
     DownRecord,
@@ -146,6 +147,8 @@ def summarize(
         open_count=len(still_open),
         open_cost_so_far=sum(r.cost for r in still_open),
         kaggle_runs=kaggle,
-        kaggle_hours_last_7_days=sum(r.hours for r in kaggle if r.ended_at >= week_ago),
+        kaggle_hours_last_7_days=sum(
+            r.hours for r in kaggle if r.ended_at >= week_ago and r.machine_shape != CPU_SHAPE
+        ),
         kaggle_weekly_quota_hours=kaggle_weekly_quota_hours,
     )

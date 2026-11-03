@@ -52,22 +52,24 @@ def dataset_metadata(user: str, label: str) -> dict[str, Any]:
 
 
 def kernel_metadata(user: str, label: str, stage: KaggleStage) -> dict[str, Any]:
-    return {
+    meta: dict[str, Any] = {
         "id": f"{user}/{kernel_slug(label)}",
         "title": f"vastgpu {label}",  # slugifies to the id
         "code_file": SCRIPT_FILE,
         "language": "python",
         "kernel_type": "script",
         "is_private": True,
-        "enable_gpu": True,
+        "enable_gpu": stage.gpu,
         "enable_tpu": False,
         "enable_internet": stage.enable_internet,
-        "machine_shape": stage.machine_shape,
-        "dataset_sources": [f"{user}/{dataset_slug(label)}"],
+        "dataset_sources": [f"{user}/{dataset_slug(label)}", *stage.datasets],
         "competition_sources": [],
-        "kernel_sources": [],
+        "kernel_sources": list(stage.kernel_sources),
         "model_sources": [],
     }
+    if stage.gpu:  # a CPU session names no accelerator
+        meta["machine_shape"] = stage.machine_shape
+    return meta
 
 
 _TEMPLATE = '''"""vastgpu runner for {label}, written by vastgpu (regenerated on every push).

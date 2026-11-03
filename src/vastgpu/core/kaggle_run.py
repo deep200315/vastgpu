@@ -185,7 +185,8 @@ def push(ctx: Ctx, stage_name: str, yes: bool) -> KaggleRunState:
     ctx.store.write_kaggle(state)
     say(
         f"pushed {ctx.config.project} @ {shas[0][:12]}: kernel {kernel} v{version} on "
-        f"{stage.machine_shape}, private, stops after {stage.timeout_hours:g} h"
+        f"{stage.machine_shape if stage.gpu else 'CPU only'}, private, stops after "
+        f"{stage.timeout_hours:g} h"
     )
     return state
 

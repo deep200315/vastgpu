@@ -368,3 +368,55 @@ def test_no_kaggle_token_reaches_any_record(kg: Fake, monkeypatch: pytest.Monkey
     written += [p for p in (kg.kaggle_state / "kernel").rglob("*") if p.is_file()]
     texts = [result.output, kg.kaggle_log.read_text(), *(p.read_text() for p in written)]
     assert all(canary not in text for text in texts)
+
+
+# --- more inputs and CPU sessions (0.4.0) -----------------------------------------------
+
+
+@pytest.mark.unit
+def test_extra_datasets_and_kernel_sources_reach_the_metadata() -> None:
+    base = tomllib.loads(KAGGLE_TOML)
+    more = {
+        "datasets": ["owner/p3-asr-slice"],
+        "kernel_sources": ["owner/vastgpu-pe-finetune"],
+    }
+    config = ProjectConfig.model_validate({**base, "stage": [{**base["stage"][0], **more}]})
+    found = config.stage("tbench")
+    assert isinstance(found, KaggleStage)
+    meta = kernel_metadata("owner", "pe-tbench", found)
+    assert meta["dataset_sources"] == ["owner/vastgpu-pe-tbench-code", "owner/p3-asr-slice"]
+    assert meta["kernel_sources"] == ["owner/vastgpu-pe-finetune"]
+    for bad in (["no-owner"], ["owner/a", "owner/a"], ["owner/x/1"]):
+        with pytest.raises(ValueError, match="owner/slug|duplicates"):
+            ProjectConfig.model_validate({**base, "stage": [{**base["stage"][0], "datasets": bad}]})
+
+
+@pytest.mark.unit
+def test_a_cpu_session_asks_for_no_gpu_and_names_no_shape() -> None:
+    base = tomllib.loads(KAGGLE_TOML)
+    config = ProjectConfig.model_validate(
+        {**base, "stage": [{**base["stage"][0], "machine_shape": "cpu"}]}
+    )
+    found = config.stage("tbench")
+    assert isinstance(found, KaggleStage)
+    assert not found.gpu
+    meta = kernel_metadata("owner", "pe-tbench", found)
+    assert meta["enable_gpu"] is False
+    assert "machine_shape" not in meta
+
+
+@pytest.mark.integration
+def test_cpu_sessions_spend_no_gpu_quota_in_the_ledger(
+    kg: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kg.write_toml(KAGGLE_TOML.replace('machine_shape = "NvidiaTeslaT4"', 'machine_shape = "cpu"'))
+    monkeypatch.setenv("FAKE_KAGGLE_RUN_SCRIPT", "1")
+    result = kg.invoke("run-all", *STAGE, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "CPU only" in result.output
+    (record,) = kg.ledger_lines()
+    assert record["machine_shape"] == "cpu"
+    meta = json.loads((kg.kaggle_state / "kernel" / "kernel-metadata.json").read_text())
+    assert meta["enable_gpu"] is False
+    summary = json.loads(kg.invoke("ledger", "--json").output)
+    assert summary["kaggle_hours_last_7_days"] == 0.0

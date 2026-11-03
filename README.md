@@ -9,8 +9,8 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.3.1 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
-re-check in `up`).
+Version 0.4.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -180,7 +180,7 @@ runs them. vastgpu never reads `~/.kaggle`: the `kaggle` CLI uses the owner's ow
 name = "tbench"
 description = "..."
 backend = "kaggle"
-machine_shape = "NvidiaTeslaT4"      # GPU T4 x2; also NvidiaL4, NvidiaL4X1, NvidiaTeslaA100, NvidiaH100, NvidiaRtxPro6000
+machine_shape = "NvidiaTeslaT4"      # GPU T4 x2; also NvidiaL4, NvidiaL4X1, NvidiaTeslaA100, NvidiaH100, NvidiaRtxPro6000, or "cpu"
 enable_internet = true               # required, stated: kaggle-cli's code defaults it to true, its docs say false
 timeout_hours = 3.0                  # kaggle kernels push --timeout (seconds)
 setup = "bash gpu/setup.sh"
@@ -188,7 +188,18 @@ run = "bash gpu/run_all.sh"
 results = ["results"]
 env = { COST = "{dph}" }             # {dph} is 0; {instance_id} and {offer_id} are empty; {gpu_name} is the shape
 after_pull = "uv run runlog validate-all results"   # optional, run locally after pull
+datasets = ["owner/p3-asr-slice"]    # optional: more datasets mounted next to the code
+kernel_sources = ["owner/vastgpu-p3-finetune"]   # optional: earlier kernels' output, e.g. a checkpoint
 ```
+
+`machine_shape = "cpu"` runs a CPU-only session (`enable_gpu` false, no `machine_shape` in the
+metadata), for data preparation that should not spend GPU quota; the ledger's weekly GPU hours
+leave such runs out. `datasets` and `kernel_sources` go into `kernel-metadata.json`'s
+`dataset_sources` (after the code dataset) and `kernel_sources` ("username/dataset-slug",
+"username/kernel-slug" in kaggle-cli's docs). A stage's own kernel is
+`<user>/vastgpu-<project>-<stage>`. Where Kaggle mounts them under `/kaggle/input` is not
+documented, so the stage should search there; whether a kernel may list its own earlier output
+as a source is not stated either (another stage's kernel is the documented case).
 
 The machine shapes are the GPU ones kaggle-cli's `docs/kernels.md` lists ("Accelerators
 available as of Sep 2026"); it notes that some are only for certain competitions or admins.
@@ -334,8 +345,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 80 unit,
-  65 integration, 3 e2e, 3 live, 26 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 82 unit,
+  66 integration, 3 e2e, 3 live, 26 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

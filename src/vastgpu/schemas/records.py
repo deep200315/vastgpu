@@ -158,6 +158,6 @@ class LedgerSummary(BaseModel):
     open_count: int
     open_cost_so_far: float
     kaggle_runs: list[KaggleRecord] = Field(default_factory=list)
-    kaggle_hours_last_7_days: float = 0.0
+    kaggle_hours_last_7_days: float = 0.0  # GPU sessions only; CPU sessions spend no GPU quota
     # Assumed (VASTGPU_KAGGLE_WEEKLY_GPU_HOURS); `kaggle quota` shows the real one.
     kaggle_weekly_quota_hours: float
