@@ -102,15 +102,27 @@ def find_offers(ctx: Ctx, stage_name: str, limit: int) -> list[Offer]:
     return sorted(offers, key=lambda o: o.dph)[:limit]
 
 
+# How many offers per gpu_name the recheck reads before giving up on finding the chosen one.
+RECHECK_LIMIT = 200
+
+
 def recheck_offer(stage: Stage, offer_id: int, max_dph: float) -> Offer:
-    query = f"{stage_query(stage, None)} id={offer_id}"
-    matches = [o for o in vastai.search_offers(query, 5, stage.disk_gb) if o.id == offer_id]
-    if len(matches) != 1:
-        raise VastgpuError(f"offer {offer_id} is gone or no longer matches the stage's query")
-    problems = offer_problems(stage, matches[0], max_dph)
+    """The chosen offer, searched for exactly as `offers` lists it (one search per gpu_name)
+    and picked out by id here: vast.ai's search answers [] to any query with an `id=` term."""
+    found = {
+        o.id: o
+        for name in stage.gpu_names
+        for o in vastai.search_offers(stage_query(stage, name), RECHECK_LIMIT, stage.disk_gb)
+    }
+    if offer_id not in found:
+        raise VastgpuError(
+            f"offer {offer_id} is gone: it is not among the {RECHECK_LIMIT} cheapest offers per "
+            f"gpu_name that the stage's query lists now (rented, removed, or no longer matching)"
+        )
+    problems = offer_problems(stage, found[offer_id], max_dph)
     if problems:
         raise VastgpuError(f"offer {offer_id} does not fit: " + "; ".join(problems))
-    return matches[0]
+    return found[offer_id]
 
 
 # up -------------------------------------------------------------------------

@@ -8,9 +8,15 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import INSTANCE_ID, Fake
-from vastgpu.core import watchdog
+from vastgpu.core import vastai, watchdog
+from vastgpu.core.project import load_project, stage_query
+from vastgpu.schemas.project import Stage
 
 UP = ("up", "--stage", "kernels", "--offer", "1001", "--max-dph", "2.5")
+
+
+def fake_stage(fake: Fake) -> Stage:
+    return load_project(fake.project).vast_stage("kernels")
 
 
 @pytest.mark.integration
@@ -36,16 +42,37 @@ def test_refuses_offer_above_max_dph(fake: Fake) -> None:
 def test_rechecks_offer_with_the_stage_query(fake: Fake) -> None:
     fake.invoke(*UP)
     (search,) = fake.calls_named("search", "offers")
-    assert search[2].endswith(" id=1001")
-    assert "gpu_ram>=80" in search[2] and "gpu_name" not in search[2]
-    assert search[3:] == ["-o", "dph", "--limit", "5", "--storage", "80", "--raw"]
+    assert search[2] == stage_query(fake_stage(fake), "H100_SXM")  # exactly what offers runs
+    assert " id" not in search[2]
+    assert search[3:] == ["-o", "dph", "--limit", "200", "--storage", "80", "--raw"]
+
+
+@pytest.mark.integration
+@pytest.mark.contract
+def test_up_finds_an_offer_the_stage_query_lists(fake: Fake) -> None:
+    """Regression: an `id=` term made the real search answer [], so every up failed."""
+    listed = fake.invoke("offers", "--stage", "kernels")
+    assert "1001" in listed.output
+    result = fake.invoke(*UP, "--yes")
+    assert result.exit_code == 0, result.output
+    assert fake.calls_named("create", "instance")[0][2] == "1001"
+    queries = [c[2] for c in fake.calls_named("search", "offers")]
+    assert queries[0] == queries[1]  # up searched the way offers did
+
+
+@pytest.mark.integration
+@pytest.mark.contract
+def test_the_fake_search_answers_an_id_term_as_vast_ai_does(fake: Fake) -> None:
+    out = vastai.search_offers("num_gpus=1 id=1001", 5, 80)
+    assert out == []
+    assert vastai.search_offers("num_gpus=1", 5, 80) != []
 
 
 @pytest.mark.integration
 def test_refuses_vanished_offer(fake: Fake) -> None:
     result = fake.invoke("up", "--stage", "kernels", "--offer", "4242", "--max-dph", "9", "--yes")
     assert result.exit_code == 1
-    assert "offer 4242 is gone" in result.output
+    assert "offer 4242 is gone: it is not among" in result.output
     assert fake.calls_named("create") == []
 
 

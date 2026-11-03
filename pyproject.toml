@@ -1,6 +1,6 @@
 [project]
 name = "vastgpu"
-version = "0.3.0"
+version = "0.3.1"
 description = "Careful wrapper around the vastai CLI for renting GPUs on vast.ai"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

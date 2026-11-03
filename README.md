@@ -9,7 +9,8 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.3.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend).
+Version 0.3.1 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+re-check in `up`).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -61,8 +62,11 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 1. Refuses if `--max-hours` is above the stage's `max_hours` (it defaults to it), or if a state
    file for `<project>-<stage>` exists (an instance may still be running; it prints the `down`
    command).
-2. Re-checks the offer: `vastai search offers '<stage query> id=<ID>'`, then checks gpu name,
-   num_gpus, gpu RAM, CUDA, disk and `$/h <= --max-dph` on the answer itself.
+2. Re-checks the offer: the same searches `offers` runs (one per gpu_name, `--limit 200`), then
+   picks the offer out by id and checks gpu name, num_gpus, gpu RAM, CUDA, disk and
+   `$/h <= --max-dph` on the answer itself. Never an `id=` term: vast.ai's search answers `[]`
+   to any query with one (seen 2026-11-03 against a live offer), which blocked every `up` in
+   0.3.0.
 3. Prints the estimate: `dph x max_hours`, the most this rental can cost before the watchdog
    destroys it (the watchdog's clock starts when it arms, a few minutes after create).
 4. Refuses without `--yes`.
@@ -331,7 +335,7 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
   stops at collection otherwise), and `contract` is added on top. `make test-counts`: 80 unit,
-  63 integration, 3 e2e, 3 live, 24 contract.
+  65 integration, 3 e2e, 3 live, 26 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

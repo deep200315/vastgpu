@@ -17,6 +17,7 @@ Scenario keys (all optional):
 """
 
 import json
+import re
 import os
 import shutil
 import sys
@@ -46,7 +47,12 @@ if command in scenario.get("stderr", {}):
     sys.exit(0)
 
 if command == "search offers":
-    emit(scenario["search"])
+    # The real search answers [] to any query with an `id=` term (seen 2026-11-03 against a
+    # live offer that the same query without `id=` listed).
+    if re.search(r"(^|\s)id\s*(=|==|!=|<|>|<=|>=|\s+in\s)", args[2]):
+        print("[]")
+    else:
+        emit(scenario["search"])
 elif command == "create instance":
     onstart = args[args.index("--onstart") + 1]
     shutil.copy(onstart, state / "onstart.sh")
