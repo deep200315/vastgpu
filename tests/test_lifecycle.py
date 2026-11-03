@@ -8,6 +8,8 @@ import pytest
 
 from tests.conftest import INSTANCE_ID, PROJECT_TOML, Fake, git, make_repo
 
+pytestmark = pytest.mark.integration
+
 STAGE = ("--stage", "kernels")
 
 
@@ -214,7 +216,11 @@ def test_down_destroys_verifies_and_closes_ledger(fake: Fake) -> None:
     assert not fake.state_file().exists()
     up_rec, down_rec = fake.ledger_lines()
     assert down_rec["kind"] == "down" and down_rec["dph"] == 2.1
-    assert down_rec["cost"] == pytest.approx(2.1 * down_rec["hours"])
+    # Fake clock: created at 09:00:00, running after one 10 s poll, gone right after destroy.
+    assert (up_rec["started_at"], down_rec["started_at"]) == ("2026-11-03T09:00:00Z",) * 2
+    assert down_rec["ended_at"] == "2026-11-03T09:00:10Z"
+    assert down_rec["hours"] == pytest.approx(10 / 3600)
+    assert down_rec["cost"] == pytest.approx(2.1 * 10 / 3600)
     assert "ledger: p2-kernels instance 7835610 $2.1000/h" in result.output
 
 

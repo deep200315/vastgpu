@@ -17,6 +17,7 @@ def fixture(name: str) -> Output:
     return Output((FIXTURES / name).read_text(), "")
 
 
+@pytest.mark.unit
 def test_query_for_stage() -> None:
     assert stage_query(STAGE, "H100_SXM") == (
         "num_gpus=1 gpu_name=H100_SXM gpu_ram>=80 disk_space>=80 cuda_vers>=13 "
@@ -25,6 +26,8 @@ def test_query_for_stage() -> None:
     assert "gpu_name" not in stage_query(STAGE, None)
 
 
+@pytest.mark.unit
+@pytest.mark.contract
 def test_offers_with_dph_total_and_cuda_max_good() -> None:
     offers = vastai.parse_offers(fixture("synthetic_offers_dph_total.json"))
     assert [(o.id, o.dph, o.cuda, o.gpu_ram) for o in offers] == [
@@ -34,11 +37,15 @@ def test_offers_with_dph_total_and_cuda_max_good() -> None:
     assert offers[0].geolocation == "Sweden, SE"
 
 
+@pytest.mark.unit
+@pytest.mark.contract
 def test_offers_with_dph_and_cuda_vers() -> None:
     (offer,) = vastai.parse_offers(fixture("synthetic_offers_dph.json"))
     assert (offer.id, offer.dph, offer.cuda, offer.reliability) == (2001, 1.9, 13.1, 0.991)
 
 
+@pytest.mark.unit
+@pytest.mark.contract
 def test_empty_json_list_is_a_real_empty_answer() -> None:
     assert vastai.parse_offers(fixture("synthetic_offers_empty.json")) == []
 
@@ -54,16 +61,22 @@ def test_empty_json_list_is_a_real_empty_answer() -> None:
         ("synthetic_error_401.json", "expected a JSON list"),
     ],
 )
+@pytest.mark.unit
+@pytest.mark.contract
 def test_unknown_offer_shapes_are_refused(name: str, message: str) -> None:
     with pytest.raises(VastaiError, match=message):
         vastai.parse_offers(fixture(name))
 
 
+@pytest.mark.unit
+@pytest.mark.contract
 def test_nothing_on_stdout_is_refused() -> None:
     with pytest.raises(VastaiError, match="expected JSON"):
         vastai.parse_offers(Output("", ""))
 
 
+@pytest.mark.unit
+@pytest.mark.contract
 def test_instance_both_field_names() -> None:
     a = vastai.parse_instance(fixture("synthetic_instance_running.json"))
     b = vastai.parse_instance(fixture("synthetic_instance_running_doc_names.json"))
@@ -78,6 +91,7 @@ def test_instance_both_field_names() -> None:
         vastai.parse_instance(Output("Instance 1 not found or no longer exists.\n", ""))
 
 
+@pytest.mark.unit
 def test_offer_problems() -> None:
     (good, pricey) = vastai.parse_offers(fixture("synthetic_offers_dph_total.json"))
     assert offer_problems(STAGE, good, max_dph=2.5) == []
@@ -86,6 +100,7 @@ def test_offer_problems() -> None:
     assert len(offer_problems(STAGE, small, max_dph=None)) == 3
 
 
+@pytest.mark.integration
 def test_offers_command_runs_one_search_per_gpu_name(fake: Fake) -> None:
     fake.write_toml(PROJECT_TOML.replace('["H100_SXM"]', '["H100_SXM", "H200"]'))
     result = fake.invoke("offers", "--stage", "kernels", "--limit", "3")
@@ -102,6 +117,8 @@ def test_offers_command_runs_one_search_per_gpu_name(fake: Fake) -> None:
     assert len([line for line in lines if "H100 SXM" in line]) == 3  # limit across both searches
 
 
+@pytest.mark.integration
+@pytest.mark.contract
 def test_offers_command_fails_loudly_on_error_object(fake: Fake) -> None:
     fake.scenario(stderr={"search offers": "synthetic_error_401.json"})
     result = fake.invoke("offers", "--stage", "kernels")
@@ -110,6 +127,7 @@ def test_offers_command_fails_loudly_on_error_object(fake: Fake) -> None:
     assert "no offers" not in result.output
 
 
+@pytest.mark.integration
 def test_offers_command_unknown_stage(fake: Fake) -> None:
     result = fake.invoke("offers", "--stage", "nope")
     assert result.exit_code == 1

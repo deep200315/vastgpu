@@ -15,8 +15,10 @@ vastgpu = "vastgpu.cli:main"
 
 [dependency-groups]
 dev = [
+    "detect-secrets>=1.5",
     "mypy>=1.13",
     "pytest>=8.3",
+    "pytest-cov>=7.0",
     "ruff>=0.8",
 ]
 
@@ -42,3 +44,20 @@ files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "unit: one function or class, no I/O beyond temp files",
+    "integration: the CLI in this process against the fake vastai and ssh",
+    "e2e: the installed vastgpu command in a fresh process, against the fakes",
+    "live: the real vast.ai API, read-only; opt-in with --live, never part of make test",
+    "contract: vast.ai CLI JSON parsed from a labelled fixture",
+]
+addopts = "--strict-markers"
+
+[tool.coverage.run]
+source = ["vastgpu.core"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true

@@ -21,7 +21,7 @@ passphrase-protected key: vastgpu runs ssh with `BatchMode=yes`, so it never sto
 ```bash
 cd ~/Downloads/nvidia-portfolio/00-vastgpu
 make install            # uv sync --python 3.12
-make lint typecheck test
+make check              # format, lint, types, tests + coverage, secret scan
 ```
 
 Run it from anywhere without installing it:
@@ -223,11 +223,31 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
 
 ## Tests
 
-`make test` runs 114 tests offline in about 15 seconds. A fake `vastai` (`tests/fakes/vastai`)
-placed first on PATH replays hand-written fixtures (`tests/fixtures/synthetic_*`, labelled
-synthetic, covering both field-name variants) and logs its argv so tests assert the exact
-commands. A fake `ssh` does the same and can run the remote command locally. They cover config
-validation, the query, both field names and refused shapes, every `up` refusal, the read-back and
-not-armed destroys, the watchdog script (and running it with a fake CLI), push/pull/run/down argv,
-the VASTGPU_* and templated env, run-all on a failed run and on SIGINT/SIGTERM mid-run, the
-ledger maths and open flag, and `check` never printing the key.
+`make check` runs the format check, lint, mypy over `src` and `tests`, the tests with branch
+coverage of `src/vastgpu/core` (floor 80%, now 87%) and a detect-secrets scan of every tracked
+file. It passes from a fresh clone in a clean shell and never touches the network.
+
+- **Fakes.** A fake `vastai` (`tests/fakes/vastai`) placed first on PATH replays the fixtures
+  in `tests/fixtures/` and logs its argv, so tests assert the exact commands. A fake `ssh` does
+  the same and can run the remote command locally. `HOME` is a temp folder, so the real
+  `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
+- **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 69 unit,
+  49 integration, 3 e2e, 3 live, 17 contract.
+- **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
+  in the Python processes they start, the fakes included (`tests/netguard/`).
+- **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
+  only when the code sleeps, so timeouts, poll counts, ledger times, hours and cost are exact.
+  The e2e tests run the installed `vastgpu` command in a fresh process; they wait on its output,
+  never with a sleep. The watchdog script runs with a fake `sleep` that records 5400 s.
+- **Contract tests** parse every vast.ai answer shape vastgpu relies on, including both
+  field-name variants and the shapes it must refuse. No real vast.ai call has been recorded, so
+  every fixture is synthetic; `tests/fixtures/README.md` lists each with its source, and a test
+  fails if one is missing.
+- **Provenance.** A run-all leaves exactly one valid `up` and `down` record, also after
+  SIGINT/SIGTERM mid-run. A canary test puts fake keys in `VAST_API_KEY` and the key file, runs
+  run-all, and checks that neither reaches the ledger, state, logs, the CLI's arguments or the
+  output.
+- **Live** (`make test-live`, the owner only): read-only, free calls to the real vast.ai with the
+  owner's own login: the installed `vastai` version, a real H100 SXM offer search and the
+  instance list, parsed with the same schemas as the fixtures. Never part of `make test`.

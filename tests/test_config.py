@@ -20,6 +20,7 @@ def with_stage(**changes: Any) -> dict[str, Any]:
     return data
 
 
+@pytest.mark.unit
 def test_example_config_is_valid() -> None:
     config = ProjectConfig.model_validate(base())
     stage = config.stage("kernels")
@@ -40,6 +41,7 @@ def test_example_config_is_valid() -> None:
         "img:latest@sha256:" + "b" * 64,
     ],
 )
+@pytest.mark.unit
 def test_pinned_images_pass(image: str) -> None:
     ProjectConfig.model_validate(with_stage(image=image))
 
@@ -56,6 +58,7 @@ def test_pinned_images_pass(image: str) -> None:
         "vllm/vllm-openai@sha256:" + "A" * 64,
     ],
 )
+@pytest.mark.unit
 def test_unpinned_images_fail(image: str) -> None:
     with pytest.raises(ValidationError, match="image"):
         ProjectConfig.model_validate(with_stage(image=image))
@@ -89,11 +92,13 @@ def test_unpinned_images_fail(image: str) -> None:
         ({"setup": ""}, "at least 1"),
     ],
 )
+@pytest.mark.unit
 def test_bad_stage_fails(changes: dict[str, Any], message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         ProjectConfig.model_validate(with_stage(**changes))
 
 
+@pytest.mark.unit
 def test_env_placeholders_are_allowed() -> None:
     env = {
         "TTC_GPU_COST_PER_HOUR": "{dph}",
@@ -103,6 +108,7 @@ def test_env_placeholders_are_allowed() -> None:
     ProjectConfig.model_validate(with_stage(env=env))
 
 
+@pytest.mark.unit
 def test_extra_query_allows_in_lists() -> None:
     ProjectConfig.model_validate(with_stage(extra_query=["geolocation in [SE,US]", "dph<3"]))
 
@@ -120,6 +126,7 @@ def test_extra_query_allows_in_lists() -> None:
         ({"unknown_top": 1}, "Extra inputs"),
     ],
 )
+@pytest.mark.unit
 def test_bad_project_fails(changes: dict[str, Any], message: str) -> None:
     data = base()
     data.update(changes)
@@ -127,6 +134,7 @@ def test_bad_project_fails(changes: dict[str, Any], message: str) -> None:
         ProjectConfig.model_validate(data)
 
 
+@pytest.mark.unit
 def test_stage_names_must_be_unique() -> None:
     data = base()
     data["stage"].append(dict(data["stage"][0]))
@@ -134,6 +142,7 @@ def test_stage_names_must_be_unique() -> None:
         ProjectConfig.model_validate(data)
 
 
+@pytest.mark.unit
 def test_extra_repos_parse_and_validate() -> None:
     data = base()
     data["extra_repo"] = [
@@ -161,6 +170,7 @@ def test_extra_repos_parse_and_validate() -> None:
         ProjectConfig.model_validate(data)
 
 
+@pytest.mark.integration
 def test_check_command_reports_invalid_toml(fake: Fake) -> None:
     fake.write_toml(PROJECT_TOML.replace("cuda:13.2.1-devel-ubuntu24.04", "cuda:latest"))
     result = fake.invoke("check")

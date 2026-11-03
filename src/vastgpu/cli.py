@@ -3,7 +3,6 @@
 import os
 import shutil
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -11,10 +10,14 @@ import typer
 
 from vastgpu.config import Settings
 from vastgpu.core import rental, vastai
+from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.project import CONFIG_PATH, load_project
 from vastgpu.core.rental import Ctx
 from vastgpu.core.store import Store, summarize
 from vastgpu.core.vastai import VastaiError, VastgpuError
+
+# The one clock every command uses; tests replace it with a fake one.
+CLOCK: Clock = SystemClock()
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -54,7 +57,7 @@ def _ctx(ctx: typer.Context) -> Ctx:
         config = load_project(project_dir)
     except VastgpuError as e:
         fail(str(e))
-    return Ctx(project_dir, config, settings, Store(settings.home))
+    return Ctx(project_dir, config, settings, Store(settings.home), CLOCK)
 
 
 def _guard[T](fn: Callable[[], T]) -> T:
@@ -216,7 +219,7 @@ def ledger(
 ) -> None:
     """Every rental with its real price, hours and cost. Open rentals are flagged."""
     store = Store(Settings().home)
-    summary = _guard(lambda: summarize(store.records(), datetime.now(UTC)))
+    summary = _guard(lambda: summarize(store.records(), CLOCK.now()))
     if as_json:
         typer.echo(summary.model_dump_json(indent=2))
     else:

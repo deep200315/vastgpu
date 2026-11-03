@@ -7,6 +7,8 @@ import pytest
 
 from tests.conftest import Fake
 
+pytestmark = pytest.mark.integration
+
 FAKE_KEY = "synthetic-test-key-0123456789abcdef"
 
 

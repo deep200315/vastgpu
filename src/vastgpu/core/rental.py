@@ -5,14 +5,14 @@ import shlex
 import signal
 import sys
 import tempfile
-import time
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import FrameType
 
 from vastgpu.config import Settings
 from vastgpu.core import remote, vastai, watchdog
+from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.project import fill_env, get_stage, offer_problems, stage_query
 from vastgpu.core.store import Store
 from vastgpu.core.vastai import VastaiError, VastgpuError
@@ -33,10 +33,6 @@ def warn(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def now() -> datetime:
-    return datetime.now(UTC)
-
-
 class Interrupted(BaseException):
     """SIGINT/SIGTERM during run-all, turned into an exception so `finally` runs."""
 
@@ -47,6 +43,7 @@ class Ctx:
     config: ProjectConfig
     settings: Settings
     store: Store
+    clock: Clock = field(default_factory=SystemClock)
 
     def stage(self, name: str) -> Stage:
         return get_stage(self.config, name)
@@ -159,7 +156,7 @@ def up(
         project_dir=str(ctx.project_dir),
         instance_id=instance_id,
         offer_id=offer_id,
-        started_at=now(),
+        started_at=ctx.clock.now(),
         max_dph=max_dph,
         max_hours=hours,
         image=stage.image,
@@ -202,7 +199,7 @@ def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
 
 def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
     poll = ctx.settings.poll_seconds
-    deadline = time.monotonic() + ctx.settings.boot_timeout_s
+    deadline = ctx.clock.monotonic() + ctx.settings.boot_timeout_s
     while True:
         inst = vastai.show_instance(state.instance_id)
         if inst is None:
@@ -218,14 +215,14 @@ def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
             break
         if inst.status in DEAD_STATUSES:
             raise VastgpuError(f"instance status is {inst.status!r}; it will never reach running")
-        if time.monotonic() > deadline:
+        if ctx.clock.monotonic() > deadline:
             raise VastgpuError(f"not running after {ctx.settings.boot_timeout_s:.0f}s")
         say(f"waiting: status {inst.status}")
-        time.sleep(poll)
+        ctx.clock.sleep(poll)
 
     say("running; waiting for SSH and the watchdog's armed line")
     probe = watchdog.armed_probe(state.max_hours)
-    deadline = time.monotonic() + ctx.settings.arm_timeout_s
+    deadline = ctx.clock.monotonic() + ctx.settings.arm_timeout_s
     last = "no answer yet"
     while True:
         try:
@@ -234,11 +231,11 @@ def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
             last = "ssh ran but the armed line is not in the log yet"
         except VastaiError as e:
             last = str(e)
-        if time.monotonic() > deadline:
+        if ctx.clock.monotonic() > deadline:
             raise VastgpuError(
                 f"watchdog not armed after {ctx.settings.arm_timeout_s:.0f}s ({last})"
             )
-        time.sleep(poll)
+        ctx.clock.sleep(poll)
     say(
         f"watchdog armed: instance {state.instance_id} destroys itself after "
         f"{state.max_hours:g} h. Next: push, run, pull, down."
@@ -250,17 +247,17 @@ def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
 
 
 def _wait_gone(ctx: Ctx, instance_id: int) -> None:
-    deadline = time.monotonic() + ctx.settings.destroy_timeout_s
+    deadline = ctx.clock.monotonic() + ctx.settings.destroy_timeout_s
     while True:
         inst = vastai.show_instance(instance_id)
         if inst is None or inst.cur_state == "unloaded":
             return
-        if time.monotonic() > deadline:
+        if ctx.clock.monotonic() > deadline:
             raise VastgpuError(
                 f"instance {instance_id} still shows status {inst.status!r} after destroy; "
                 f"check https://cloud.vast.ai/instances/ and run down again"
             )
-        time.sleep(ctx.settings.poll_seconds)
+        ctx.clock.sleep(ctx.settings.poll_seconds)
 
 
 def _destroy_and_close(ctx: Ctx, state: InstanceState, reason: str) -> DownRecord | None:
@@ -279,7 +276,7 @@ def _destroy_and_close(ctx: Ctx, state: InstanceState, reason: str) -> DownRecor
             f"check the vast.ai billing page for what it cost"
         )
         return None
-    record = DownRecord.close(state, state.dph, now(), reason)
+    record = DownRecord.close(state, state.dph, ctx.clock.now(), reason)
     ctx.store.append(record)
     return record
 
@@ -355,7 +352,7 @@ def run_env(ctx: Ctx, stage: Stage, state: InstanceState, git_commit: str) -> di
         "offer_id": env["VASTGPU_OFFER_ID"],
         "label": state.label,
         "git_commit": git_commit,
-        "date": now().strftime("%Y-%m-%d"),
+        "date": ctx.clock.now().strftime("%Y-%m-%d"),
         "image": env["VASTGPU_IMAGE"],
         "gpu_name": env["VASTGPU_GPU_NAME"],
     }
@@ -378,7 +375,10 @@ def run(ctx: Ctx, stage_name: str) -> int:
         f"export {exports} && cd {shlex.quote(ctx.config.remote_dir)} "
         f"&& ( {stage.setup} ) && ( {stage.run} )"
     )
-    log = ctx.store.logs_dir / f"{state.label}-{state.instance_id}-{now():%Y%m%dT%H%M%SZ}.log"
+    log = (
+        ctx.store.logs_dir
+        / f"{state.label}-{state.instance_id}-{ctx.clock.now():%Y%m%dT%H%M%SZ}.log"
+    )
     say(f"running {stage.name} on instance {state.instance_id}; log: {log}")
     code = remote.ssh_stream(ctx.ssh(state, command), log)
     say(f"remote exit code {code}; log: {log}")
@@ -435,7 +435,7 @@ def run_all(
     The exit code is run's, 130 on SIGINT/SIGTERM, or 1 if another step failed.
     """
     label = ctx.label(stage_name)
-    began = now()
+    began = ctx.clock.now()
     signals = (signal.SIGINT, signal.SIGTERM)
     previous = {sig: signal.getsignal(sig) for sig in signals}
     for sig in signals:
@@ -486,7 +486,7 @@ def _final_down(ctx: Ctx, stage_name: str, label: str, code: int) -> int:
             return code
         except VastgpuError as e:
             warn(f"error: down attempt {attempt} failed: {e}")
-            time.sleep(ctx.settings.poll_seconds)
+            ctx.clock.sleep(ctx.settings.poll_seconds)
     warn(
         f"INSTANCE MAY STILL BE RUNNING AND BILLING: run "
         f"`vastgpu --project {ctx.project_dir} down --stage {stage_name}` now"

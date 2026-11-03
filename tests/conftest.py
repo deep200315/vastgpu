@@ -1,17 +1,83 @@
-"""Test harness: fake `vastai` and `ssh` first on PATH, a temp VASTGPU_HOME and a git project."""
+"""Test policy (ENGINEERING.md section 12) and the harness: fake `vastai` and `ssh` first on
+PATH, a temp VASTGPU_HOME, a git project and a fake clock.
+
+Every test carries exactly one tier marker: unit, integration, e2e or live; `contract` is added
+on top. Live tests run only with --live. Network access is blocked in every non-live test, in
+this process and in the Python processes tests start (the fakes included: tests/netguard goes
+on their PYTHONPATH). In-process commands run on a fake clock, so polling never sleeps.
+"""
 
 import json
 import os
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner, Result
 
+from tests.netguard.sitecustomize import GUARDS
+from vastgpu import cli
 from vastgpu.cli import app
+
+TIERS = ("unit", "integration", "e2e", "live")
+NETGUARD_DIR = Path(__file__).parent / "netguard"
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--live", action="store_true", help="also run live tests (real vast.ai)")
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    unmarked = []
+    for item in items:
+        tiers = [t for t in TIERS if item.get_closest_marker(t)]
+        if len(tiers) != 1:
+            unmarked.append(f"{item.nodeid}: {tiers or 'none'}")
+        if item.get_closest_marker("live") and not config.getoption("--live"):
+            item.add_marker(pytest.mark.skip(reason="live test: run with --live"))
+    if unmarked:
+        raise pytest.UsageError(
+            "every test needs exactly one of " + ", ".join(TIERS) + ":\n" + "\n".join(unmarked)
+        )
+
+
+@pytest.fixture(autouse=True)
+def _no_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if request.node.get_closest_marker("live"):
+        return
+    for (owner, name), guard in GUARDS.items():
+        monkeypatch.setattr(owner, name, guard)
+
+
+@dataclass
+class FakeClock:
+    """Time moves only when the code sleeps, so timeouts and durations are exact."""
+
+    start: datetime = datetime(2026, 11, 3, 9, 0, tzinfo=UTC)
+    elapsed: float = 0.0
+    sleeps: list[float] = field(default_factory=list)
+
+    def now(self) -> datetime:
+        return self.start + timedelta(seconds=self.elapsed)
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.elapsed += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    fake_clock = FakeClock()
+    monkeypatch.setattr(cli, "CLOCK", fake_clock)
+    return fake_clock
+
 
 TESTS = Path(__file__).parent
 FAKES = TESTS / "fakes"
@@ -79,6 +145,7 @@ class Fake:
     vastai_log: Path
     ssh_log: Path
     scenario_path: Path
+    clock: FakeClock
     env: dict[str, str] = field(default_factory=dict)
 
     def scenario(self, **changes: Any) -> None:
@@ -117,7 +184,7 @@ class Fake:
 
 
 @pytest.fixture
-def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Fake]:
+def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> Iterator[Fake]:
     f = Fake(
         root=tmp_path,
         project=tmp_path / "proj",
@@ -126,6 +193,7 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Fake]:
         vastai_log=tmp_path / "vastai-argv.jsonl",
         ssh_log=tmp_path / "ssh-argv.jsonl",
         scenario_path=tmp_path / "scenario.json",
+        clock=clock,
     )
     f.state.mkdir()
     f.scenario()
@@ -142,10 +210,12 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Fake]:
         "PATH": f"{FAKES}{os.pathsep}{os.environ['PATH']}",
         "HOME": str(tmp_path / "user-home"),
         "VASTGPU_HOME": str(f.home),
-        "VASTGPU_POLL_SECONDS": "0",
-        "VASTGPU_BOOT_TIMEOUT_S": "5",
-        "VASTGPU_ARM_TIMEOUT_S": "0.3",
-        "VASTGPU_DESTROY_TIMEOUT_S": "5",
+        "PYTHONPATH": str(NETGUARD_DIR),
+        # Fake-clock seconds: three polls to arm, six to boot or to disappear after destroy.
+        "VASTGPU_POLL_SECONDS": "10",
+        "VASTGPU_BOOT_TIMEOUT_S": "60",
+        "VASTGPU_ARM_TIMEOUT_S": "30",
+        "VASTGPU_DESTROY_TIMEOUT_S": "60",
         "FAKE_VASTAI_LOG": str(f.vastai_log),
         "FAKE_VASTAI_STATE": str(f.state),
         "FAKE_VASTAI_FIXTURES": str(FIXTURES),

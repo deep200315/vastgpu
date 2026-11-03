@@ -56,12 +56,14 @@ def records() -> list[UpRecord | DownRecord]:
     ]
 
 
+@pytest.mark.unit
 def test_down_record_maths() -> None:
     rec = DownRecord.close(state(1, 2.4, T0), 2.4, T0 + timedelta(minutes=90), "down")
     assert rec.hours == pytest.approx(1.5)
     assert rec.cost == pytest.approx(3.6)
 
 
+@pytest.mark.unit
 def test_summary_totals_and_open_flag() -> None:
     summary = summarize(records(), now=T0 + timedelta(hours=7))
     assert [r.open for r in summary.rentals] == [False, False, True]
@@ -72,6 +74,7 @@ def test_summary_totals_and_open_flag() -> None:
     assert summary.open_cost_so_far == pytest.approx(2.0)
 
 
+@pytest.mark.integration
 def test_ledger_is_append_only(fake: Fake) -> None:
     store = Store(fake.home)
     recs = records()
@@ -82,6 +85,7 @@ def test_ledger_is_append_only(fake: Fake) -> None:
     assert store.records() == recs[:2]
 
 
+@pytest.mark.integration
 def test_ledger_command_text_and_json(fake: Fake) -> None:
     store = Store(fake.home)
     for rec in records():
@@ -99,6 +103,7 @@ def test_ledger_command_text_and_json(fake: Fake) -> None:
     assert [r["open"] for r in data["rentals"]] == [False, False, True]
 
 
+@pytest.mark.integration
 def test_empty_ledger(fake: Fake) -> None:
     result = fake.invoke("ledger")
     assert result.exit_code == 0
@@ -106,6 +111,7 @@ def test_empty_ledger(fake: Fake) -> None:
     assert "OPEN" not in result.output
 
 
+@pytest.mark.integration
 def test_corrupt_ledger_is_an_error(fake: Fake) -> None:
     fake.home.mkdir(parents=True)
     (fake.home / "ledger.jsonl").write_text('{"kind": "up", "label": "x"}\n')
