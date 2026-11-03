@@ -1,1 +1,226 @@
 # vastgpu
+
+A small wrapper around the official `vastai` CLI that the portfolio projects use to rent GPUs on
+vast.ai. Each project describes its GPU stages in `gpu/vastai.toml`. `vastgpu` finds an offer,
+rents it with a watchdog that destroys it after a deadline, ships committed code, runs the stage
+over ssh, brings the results back, destroys the instance, and records what it really cost.
+
+## Spend rule (from `../VASTAI.md`)
+
+> Creating an instance is a purchase. Only the owner runs `vastgpu up` / `vastgpu run-all`, or a
+> session after the owner said yes in words to a specific offer id, $/hour and max hours. Every
+> rental is written to the `vastgpu` ledger with the real `dph` read from the instance, start,
+> end and cost; results record that real price instead of a placeholder.
+
+## One-time setup (owner, in your own terminal)
+
+Follow `../VASTAI.md`: install the CLI (`uv tool install vastai`), run `vastai set api-key <key>`,
+and register an SSH key with `vastai create ssh-key ~/.ssh/id_ed25519.pub`. Use an ssh-agent for a
+passphrase-protected key: vastgpu runs ssh with `BatchMode=yes`, so it never stops at a prompt.
+
+```bash
+cd ~/Downloads/nvidia-portfolio/00-vastgpu
+make install            # uv sync --python 3.12
+make lint typecheck test
+```
+
+Run it from anywhere without installing it:
+
+```bash
+VG="uv run --project $HOME/Downloads/nvidia-portfolio/00-vastgpu vastgpu"
+$VG --project ~/Downloads/nvidia-portfolio/02-one-kernel-four-ways check
+```
+
+(`uv run --project` picks the vastgpu environment; the second `--project` is vastgpu's own
+option, the project directory holding `gpu/vastai.toml`. It defaults to the current directory.)
+
+## Commands
+
+All take `--project <dir>` before the command; every stage command takes `--stage <name>`.
+
+| Command | What it does |
+| --- | --- |
+| `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` and `rsync` exist; `gpu/vastai.toml` validates. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
+| `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, location. |
+| `up --stage S --offer ID --max-dph X [--max-hours H] --yes` | Rents one instance. Details below. |
+| `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar.gz HEAD`, `vastai copy local:<tmp> C.<id>:/workspace/<file>`, unpack into its `remote_dir` over ssh. Records the SHAs in the state file. |
+| `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
+| `pull --stage S` | `vastai copy C.<id>:<remote_dir>/<path> local:<project>/<parent of path>` for each results path (see "copy nesting" below). A missing path is a warning. |
+| `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. |
+| `run-all --stage S --offer ID --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Prints the ledger line at the end. |
+| `ledger [--json]` | Every rental: start, end, label, instance, offer, real $/h, hours, cost, and the total. Open rentals (an `up` with no `down`) are flagged with `!!! OPEN RENTAL` and the exact `down` command. |
+
+### What `up` does, in order
+
+1. Refuses if `--max-hours` is above the stage's `max_hours` (it defaults to it), or if a state
+   file for `<project>-<stage>` exists (an instance may still be running; it prints the `down`
+   command).
+2. Re-checks the offer: `vastai search offers '<stage query> id=<ID>'`, then checks gpu name,
+   num_gpus, gpu RAM, CUDA, disk and `$/h <= --max-dph` on the answer itself.
+3. Prints the estimate: `dph x max_hours`, the most this rental can cost before the watchdog
+   destroys it (the watchdog's clock starts when it arms, a few minutes after create).
+4. Refuses without `--yes`.
+5. `vastai create instance <id> --image <img> --disk <GB> --ssh --direct --label <project>-<stage>
+   --cancel-unavail --onstart <file> --raw` and takes the id from `new_contract`. The state file
+   is written at once, so a crash still leaves a record for `down`.
+6. Polls `show instance`. The first answer gives the **real** price (`dph_total`/`dph`): it is
+   written to the ledger (`up` record) and, if above `--max-dph`, the instance is destroyed at once.
+   `exited`, `unknown` or `offline` also destroy it (the docs say these never reach running).
+7. Waits for SSH and for the watchdog's armed line with the expected deadline. Not armed within
+   `VASTGPU_ARM_TIMEOUT_S` (default 600 s): destroy and fail.
+
+Any failure or Ctrl-C after create destroys the instance and closes its ledger entry.
+
+### The watchdog (the onstart script)
+
+vast.ai has no auto-destroy flag. The onstart script starts a background watchdog that logs to
+`/var/log/vastgpu-watchdog.log`, refuses to arm unless `CONTAINER_ID` and `CONTAINER_API_KEY` are
+set, installs `vastai==1.10.0` into `/opt/vastgpu-cli` (apt-get `python3 python3-venv`, then pip
+in a venv; Ubuntu 24.04 blocks system pip), writes `armed instance=<id> deadline_utc=<time>
+sleep_seconds=<N>`, sleeps `max_hours`, then runs
+`VAST_API_KEY="$CONTAINER_API_KEY" vastai destroy instance "$CONTAINER_ID" -y --raw`, retrying
+every 5 minutes until the destroy ends the container. It never prints the key. It needs an image
+with `apt-get` (Debian/Ubuntu); on any other image it does not arm and `up` destroys the instance.
+
+## `gpu/vastai.toml`
+
+Every project uses this schema. Unknown keys are errors.
+
+```toml
+project = "p2"                                  # slug; instance label = "<project>-<stage>"
+remote_dir = "/workspace/02-one-kernel-four-ways"   # always explicit: where push unpacks the project
+
+[[stage]]
+name = "kernels"                                # slug, unique
+description = "Four-way kernel comparison"
+gpu_names = ["H100_SXM"]                        # vast.ai gpu_name values, underscores for spaces
+num_gpus = 1
+min_gpu_ram_gb = 80                             # per GPU, GB
+min_cuda = 13.0                                 # offer's max CUDA (cuda_vers / cuda_max_good) >= this
+disk_gb = 80                                    # --disk; cannot change later
+image = "nvidia/cuda:13.2.1-devel-ubuntu24.04"  # pinned: a version tag or a sha256 digest
+setup = "bash gpu/setup.sh"                     # run in remote_dir on the instance
+run = "bash gpu/run_all.sh"
+results = ["results", "profiles"]               # paths under remote_dir that pull brings back
+max_hours = 3.0                                 # default watchdog / --max-hours ceiling
+extra_query = ["reliability>0.98", "verified=true", "rentable=true"]   # optional
+env = { K4_EXAMPLE = "1" }                      # optional, exported for setup and run
+
+[[extra_repo]]                                  # optional, any number
+path = "../02-one-kernel-four-ways"             # local git repo, relative to the project dir
+remote_dir = "/workspace/02-one-kernel-four-ways"
+```
+
+Validation:
+
+- `project`, stage `name`: slugs (`a-z`, `0-9`, `-`). Stage names unique.
+- `remote_dir` (project and extra repos): absolute, no `..`, no spaces, not `/` or `/root`, all
+  distinct. No directory is derived from the project slug.
+- `image`: `repo:tag` with a tag other than `latest`, or a digest ref `repo@sha256:<64 hex>` /
+  `repo:tag@sha256:<64 hex>` (both count as pinned). No tag, or `:latest` without a digest, fails.
+- Numbers (`num_gpus`, `min_gpu_ram_gb`, `min_cuda`, `disk_gb`, `max_hours`) are positive.
+- `results`: relative, no `..`, no `:`, no duplicates.
+- `extra_query`: each item is one `field op value` term (or `field in [a,b]`); it may not set
+  `id`, `num_gpus`, `gpu_name`, `gpu_ram`, `disk_space`, `cuda_vers` or `cuda_max_good`.
+- `env`: names are shell identifiers and may not start with `VASTGPU_`. Values may use these
+  placeholders, filled by `run` from the real read-back values: `{dph}`, `{instance_id}`,
+  `{offer_id}`, `{label}`, `{git_commit}` and `{date}` (UTC `YYYY-MM-DD` at run time). Any other
+  `{name}`, `{}` or a format spec like `{dph:.2f}` is a validation error. Write `{{` / `}}` for
+  literal braces. Example from P1:
+  `env = { TTC_GPU_COST_PER_HOUR = "{dph}", TTC_GPU_COST_SOURCE = "vast.ai instance {instance_id} dph_total via vastgpu, {date}" }`
+- `extra_repo.path`: relative to the project dir (it may start with `..`) and must end in a plain
+  directory name; those names must be unique (they key `VASTGPU_EXTRA_COMMITS`).
+
+The search query for a stage is
+`num_gpus=<n> gpu_name=<name> gpu_ram>=<GB> disk_space>=<GB> cuda_vers>=<v> <extra_query...>`,
+run as `vastai search offers '<query>' -o dph --limit N --storage <disk_gb> --raw`.
+
+## Environment on the instance (`run`)
+
+The stage `env` (templates filled) plus, with these exact names:
+
+| Variable | Value |
+| --- | --- |
+| `VASTGPU_PROVIDER` | `vast.ai` |
+| `VASTGPU_INSTANCE_ID` | the instance id (`new_contract`) |
+| `VASTGPU_OFFER_ID` | the offer id rented |
+| `VASTGPU_LABEL` | `<project>-<stage>` |
+| `VASTGPU_DPH` | the real `dph_total` read back from the instance |
+| `VASTGPU_GIT_COMMIT` | the project SHA pushed |
+| `VASTGPU_EXTRA_COMMITS` | `<repo dir name>=<sha>,...` for the extra repos, in config order (empty if none) |
+
+## Files
+
+`VASTGPU_HOME` (default `~/.vastgpu`):
+
+- `ledger.jsonl`: append-only `up` and `down` records (Pydantic, never rewritten).
+- `instances/<label>.json`: the current instance for a project+stage.
+- `logs/<label>-<instance>-<time>.log`: `run` output.
+- `known_hosts/<instance>`: one ssh known_hosts file per instance (vast.ai reuses host:port pairs).
+
+Other settings (`.env.example`): `VASTGPU_POLL_SECONDS` (10), `VASTGPU_BOOT_TIMEOUT_S` (1200),
+`VASTGPU_ARM_TIMEOUT_S` (600), `VASTGPU_DESTROY_TIMEOUT_S` (180).
+
+## vast.ai facts this relies on
+
+Checked against docs.vast.ai (read 2026-11-03) and the `vastai` 1.10.0 source from PyPI
+(sdist sha256 `c31aa2851251a26f35c5ddb9f3b10d409f49bedbad33eaa332aafba9c70c084f`). Source paths are
+inside the `vastai/` package. Every call passes `--raw`, a global flag accepted after any
+subcommand (`cli/parser.py`, `apwrap.add_argument`).
+
+| Call / field | Reference |
+| --- | --- |
+| `search offers '<q>' -o dph --limit N --storage GB` | docs `cli/reference/search-offers`; `cli/commands/offers.py:22-33`. `-o dph` is aliased to `dph_total` and `cuda_vers` to `cuda_max_good` (`api/query.py:168-175`); `gpu_ram` in the query is GB and is multiplied by 1000 (`api/query.py:177-180`); offers return MB (`cli/display.py:69`). `--storage` (default 5 GiB) is the disk size the returned `dph_total` is priced with, so vastgpu passes the stage's `disk_gb`. |
+| Offer fields `id gpu_name num_gpus gpu_ram disk_space dph_total cuda_max_good reliability geolocation` | `cli/display.py:58-84`; docs `api-reference/search/search-offers` example. Also accepted: `dph`, `cuda_vers` (docs `cli/reference/search-offers` field table). |
+| `create instance <id> --image --disk --ssh --direct --label --cancel-unavail --onstart <file>` | docs `cli/reference/create-instance`; `cli/commands/instances.py:122-150` (the onstart file is read locally, `:84-86`). Result `{"success": true, "new_contract": <id>}` (docs "Return value"). |
+| `show instance <id>` | docs `cli/reference/show-instance` and `api-reference/instances/show-instance`; `instances.py:41-58` (`{"instances": null}` when not found). Fields `actual_status` (or `status`), `dph_total` (or `dph`), `cur_state` (`unloaded` = released on destroy). |
+| `destroy instance <id> -y` | docs `cli/reference/destroy-instance`; `instances.py:226-248`. |
+| `copy SRC DST`, `C.<id>:path`, `local:path` | docs `cli/reference/copy` and `guides/instances/storage/data-movement`; `cli/commands/storage.py:35-118`. |
+| `ssh-url <id>` | docs `cli/reference/ssh-url`; `cli/commands/misc.py:153-225` (prints `ssh://root@host:port`). |
+| `show instances` (check `--online`) | docs `cli/reference/show-instances`; `instances.py:1060-1063` (a flat JSON list). |
+| `CONTAINER_ID`, `CONTAINER_API_KEY` | docs `guides/instances/docker-environment`, "Predefined Variables" and "Using the CLI from Inside an Instance"; also `serverless/remote/serve_deployment.py:25-28`. |
+| `VAST_API_KEY` and `~/.config/vastai/vast_api_key` | `cli/main.py:154`, `cli/util.py:177` (honours `XDG_CONFIG_HOME`). |
+| onstart limit 4048 characters; `exited`/`unknown`/`offline` never reach running | docs `api-reference/instances/show-instance`, "Key Quirks". |
+
+### Things the source showed that the docs do not say
+
+- **Errors exit 0.** With `--raw`, an HTTP error prints `{"error": true, "status_code": N, "msg":
+  ...}` to stderr and the process exits 0 (`cli/main.py:54-64, 213-255`). vastgpu checks stderr
+  for that object on every call and treats anything that is not the expected JSON as an error,
+  never as an empty result.
+- **`destroy instance` needs `-y`.** 1.10.0 asks `[y/N]` on stdin and, on EOF, prints "Aborted."
+  and destroys nothing (`instances.py:237-247`). The docs page does not list `-y`. Both vastgpu
+  and the watchdog pass it, and the watchdog pins 1.10.0. It also discards the API result, so
+  `--raw` prints nothing on success (`instances.py:248`); vastgpu verifies with `show instance`.
+- **`copy` ignores rsync's exit code** (`storage.py:102-118`). vastgpu requires the printed rsync
+  line, then verifies: push by unpacking the archive over ssh, pull by checking the local path
+  and rsync's error text.
+- **copy nesting.** rsync puts a source directory *inside* the destination unless the source ends
+  in `/` (docs `data-movement`: "Leave a '/' at the end of the source directory..."). So `pull`
+  copies `C.<id>:<remote_dir>/<path>` into `local:<project>/<parent of path>`, which lands at
+  `<project>/<path>` for files and directories alike, instead of `local:<project>/<path>`.
+
+### Could not confirm
+
+- **Digest image refs.** `create instance --image` passes the string through untouched
+  (`instances.py:126`, `api/instances.py:245` puts it in the payload's `image` field); nothing in
+  the source or docs mentions digests, and the template docs say the image field "must be in the
+  format `repository/image_name:tag`" (`guides/templates/template-settings`). Whether vast.ai's
+  servers accept `repo@sha256:...` is unconfirmed. vastgpu still accepts digest refs as pinned;
+  if one is rejected, use a version tag.
+- The watchdog has only run locally with a fake CLI (`tests/test_up.py`), never on a real
+  instance. Its apt-get/pip install time counts against `VASTGPU_ARM_TIMEOUT_S`.
+- Whether a destroyed instance shows as `{"instances": null}`, a 404, or `cur_state: "unloaded"`:
+  all three are treated as gone; which one vast.ai returns has not been observed.
+- No command has been run against real vast.ai.
+
+## Tests
+
+`make test` runs 114 tests offline in about 15 seconds. A fake `vastai` (`tests/fakes/vastai`)
+placed first on PATH replays hand-written fixtures (`tests/fixtures/synthetic_*`, labelled
+synthetic, covering both field-name variants) and logs its argv so tests assert the exact
+commands. A fake `ssh` does the same and can run the remote command locally. They cover config
+validation, the query, both field names and refused shapes, every `up` refusal, the read-back and
+not-armed destroys, the watchdog script (and running it with a fake CLI), push/pull/run/down argv,
+the VASTGPU_* and templated env, run-all on a failed run and on SIGINT/SIGTERM mid-run, the
+ledger maths and open flag, and `check` never printing the key.
