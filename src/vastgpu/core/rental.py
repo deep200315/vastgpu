@@ -258,7 +258,7 @@ def create(ctx: Ctx, plan: Plan, pair: str | None = None) -> tuple[InstanceState
         image=stage.image,
         gpu_name=offer.gpu_name if offer else None,
         num_gpus=offer.num_gpus if offer else None,
-        vm=stage.vm,
+        vm=bool(stage.vm),
         pair=pair,
     )
     ctx.store.write_state(state)

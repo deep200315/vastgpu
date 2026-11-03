@@ -27,6 +27,20 @@ def test_query_for_stage() -> None:
 
 
 @pytest.mark.unit
+def test_a_cuda_floor_below_12_is_checked_here_not_in_the_search() -> None:
+    """vast.ai's search returns no offers for cuda_vers>=11.0 (or 9.0, 10.0), though every
+    offer it lists has CUDA 12.2 or more (measured 2026-11-03; see SEARCH_CUDA_FLOOR)."""
+    old = STAGE.model_copy(update={"min_cuda": 11.8})
+    assert "cuda_vers" not in stage_query(old, "H100_SXM")
+    assert "cuda_vers>=12 " in stage_query(STAGE.model_copy(update={"min_cuda": 12.0}), None)
+    offer = vastai.parse_offers(fixture("synthetic_offers_dph_total.json"))[0]
+    assert offer_problems(old, offer.model_copy(update={"cuda": 11.5}), None) == [
+        "CUDA 11.5 < 11.8"
+    ]
+    assert offer_problems(old, offer.model_copy(update={"cuda": 12.4}), None) == []
+
+
+@pytest.mark.unit
 @pytest.mark.contract
 def test_offers_with_dph_total_and_cuda_max_good() -> None:
     offers = vastai.parse_offers(fixture("synthetic_offers_dph_total.json"))

@@ -32,3 +32,22 @@ def test_real_offers_parse_with_the_offer_schema() -> None:
 
 def test_real_instance_list_is_a_json_list() -> None:
     assert vastai.list_instances() >= 0
+
+
+def test_real_search_cuda_and_vm_terms_behave_as_vastgpu_assumes() -> None:
+    """What 0.8.0 relies on (measured 2026-11-03): a cuda_vers threshold of 12 or more filters
+    correctly; below 12 the search returns nothing, so vastgpu leaves it out; vms_enabled=false
+    and =true each return only their kind of machine."""
+    base = "num_gpus=1 gpu_name=RTX_4090 rentable=true"
+    every = vastai.search_offers(base, 1000, 30)
+    assert every, "no RTX 4090 offer listed; try later"
+    for floor in (12.0, 12.8, 13.0):
+        found = vastai.search_offers(f"{base} cuda_vers>={floor:g}", 1000, 30)
+        assert all(o.cuda >= floor for o in found)
+    if min(o.cuda for o in every) >= 11.0:
+        assert vastai.search_offers(f"{base} cuda_vers>=11.0", 1000, 30) == [], (
+            "vast.ai now answers cuda_vers>=11.0: SEARCH_CUDA_FLOOR may no longer be needed"
+        )
+    for wanted in (False, True):
+        found = vastai.search_offers(f"{base} vms_enabled={str(wanted).lower()}", 1000, 30)
+        assert all(o.vms_enabled is wanted for o in found)

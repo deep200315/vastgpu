@@ -11,7 +11,12 @@ import typer
 from vastgpu.config import Settings
 from vastgpu.core import kaggle, kaggle_run, pair, rental, vastai
 from vastgpu.core.clock import Clock, SystemClock
-from vastgpu.core.project import CONFIG_PATH, get_any_stage, load_project
+from vastgpu.core.project import (
+    CONFIG_PATH,
+    SEARCH_CUDA_FLOOR,
+    get_any_stage,
+    load_project,
+)
 from vastgpu.core.rental import Ctx
 from vastgpu.core.store import Store, summarize
 from vastgpu.core.vastai import VastaiError, VastgpuError
@@ -206,8 +211,15 @@ def _print_offers(c: Ctx, stage: str, limit: int) -> None:
         )
     chosen = c.stage(stage)
     typer.echo(f"($/h is dph_total priced with the stage's {chosen.disk_gb} GB disk)")
-    if chosen.vm:
+    if chosen.vm is True:
         typer.echo("(vm stage: only machines with vms_enabled=true; VMs boot more slowly)")
+    elif chosen.vm is False:
+        typer.echo("(vm = false: only machines with vms_enabled=false)")
+    if chosen.min_cuda < SEARCH_CUDA_FLOOR:
+        typer.echo(
+            f"(min_cuda {chosen.min_cuda:g} is below {SEARCH_CUDA_FLOOR:g}: vast.ai's search "
+            "returns nothing for such a cuda_vers term, so CUDA is checked here instead)"
+        )
 
 
 @app.command()

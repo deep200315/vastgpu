@@ -19,8 +19,9 @@ the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
 `--cheapest`, 0.6.0 pushes and pulls by streaming tar over ssh instead of `vastai copy`, 0.7.0
 arms the watchdog with curl instead of a pip-installed CLI, fails fast on NOT ARMED, and saves
-diagnostics before destroying an instance that did not arm, 0.8.0 adds paired stages and gives
-every run its watchdog deadline as `VASTGPU_DEADLINE_UTC`).
+diagnostics before destroying an instance that did not arm, 0.8.0 adds paired stages, gives
+every run its watchdog deadline as `VASTGPU_DEADLINE_UTC`, lets `vm = false` keep VM machines
+out, and leaves out the `cuda_vers` search terms below 12 that vast.ai answers with nothing).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -200,6 +201,11 @@ docs.vast.ai virtual-machines page, read 2026-11-03).
   there as everywhere (`vastai copy` would refuse paths of a VM anyway: "copy between VM
   instances does not currently support subpaths", `cli/commands/storage.py:123-126`).
 - The state file and the ledger's `up` record carry `vm: true`.
+- `vm = false` is the opposite, and explicit: the search adds `vms_enabled=false` and `up`
+  refuses an offer whose `vms_enabled` is true, so a container stage never lands on a machine
+  set up for VMs. Leave `vm` out to accept both kinds (as before 0.8.0). The real search honours
+  both values (2026-11-03, RTX 4090: `vms_enabled=false` gave 43 offers, all false;
+  `vms_enabled=true` gave 5, all true).
 
 ### Kaggle stages (`backend = "kaggle"`)
 
@@ -394,6 +400,23 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
   $0.05) failed at push that way, with no detail. Streaming tar over the ssh vastgpu already
   uses needs only `tar` on the instance, and reports ssh's exit code and stderr.
 
+### Measured on the real search (2026-11-03, read-only, `tests/test_live.py`)
+
+- **Every search is a sample.** The same RTX 4090 query run twice returned 46 offers each time
+  and only 21 in common; seven searches returned 136 distinct ids between them, with no `--limit`
+  reached. So an offer one search shows and the next does not is not gone, and a stricter
+  `cuda_vers` looking like it "keeps" offers a looser one "drops" is the sample, not the filter:
+  `>=12.0` against `>=12.8` shared 21 of 46 ids, the same as the identical pair. vastgpu re-checks
+  offers with fresh searches and lets create decide (0.3.1, 0.5.0).
+- **`cuda_vers` below 12 returns nothing.** `cuda_vers>=9.0`, `>=10.0`, `>=11.0`, `>11.0` and
+  `cuda_max_good>=11.0` all returned 0 offers, though every RTX 4090 offer listed has
+  `cuda_max_good` 12.2 or more. `>=11.9`, `>=12.0` and `>=12.1` returned as many as no filter, and
+  `>=12.8` and `>=13.0` returned only offers at or above the threshold. The CLI sends the value
+  as a string (`"12.0"`; `cuda_vers` has no multiplier, `api/query.py:378-394`), and what the
+  server does with it is not documented. So vastgpu sends the term only when `min_cuda` is 12 or
+  more (`SEARCH_CUDA_FLOOR`), and otherwise checks each offer's CUDA itself, as it always does;
+  `offers` says so.
+
 ### Could not confirm
 
 - **Digest image refs.** `create instance --image` passes the string through untouched
@@ -437,8 +460,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 86 unit,
-  92 integration, 5 e2e, 3 live, 27 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 88 unit,
+  92 integration, 5 e2e, 4 live, 28 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
@@ -457,5 +480,6 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   run-all, and checks that neither reaches the ledger, state, logs, the CLI's arguments or the
   output.
 - **Live** (`make test-live`, the owner only): read-only, free calls to the real vast.ai with the
-  owner's own login: the installed `vastai` version, a real H100 SXM offer search and the
-  instance list, parsed with the same schemas as the fixtures. Never part of `make test`.
+  owner's own login: the installed `vastai` version, a real H100 SXM offer search, the
+  instance list, and the `cuda_vers` and `vms_enabled` search behaviour vastgpu relies on,
+  parsed with the same schemas as the fixtures. Never part of `make test`.

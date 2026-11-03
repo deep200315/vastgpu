@@ -13,6 +13,13 @@ CONFIG_PATH = Path("gpu") / "vastai.toml"
 # `vastai search offers` multiplies gpu_ram by 1000 to send MB (api/query.py:177-180), and offers
 # report gpu_ram in MB (cli/display.py:69; "gpu_ram in CLI = GB; in REST API = MB" in the API docs).
 MB_PER_GB = 1000
+# vast.ai's search answers no offers at all for a cuda_vers threshold below 12. Measured
+# 2026-11-03 on RTX 4090 offers, every one with cuda_max_good 12.2 or more: >=9.0, >=10.0,
+# >=11.0, >11.0 and cuda_max_good>=11.0 gave 0 offers; >=11.9, >=12.0 and >=12.1 gave as many as
+# no filter; >=12.8 and >=13.0 gave only offers at or above the threshold. (The CLI sends the
+# value as a string, "12.0", api/query.py:378-394.) Below this floor the term is left out of the
+# search, and offer_problems checks each offer's CUDA instead, as it does anyway.
+SEARCH_CUDA_FLOOR = 12.0
 
 
 def load_project(project_dir: Path) -> ProjectConfig:
@@ -77,8 +84,8 @@ def stage_query(stage: Stage, gpu_name: str | None) -> str:
     terms += [
         f"gpu_ram>={_num(stage.min_gpu_ram_gb)}",
         f"disk_space>={stage.disk_gb}",
-        f"cuda_vers>={_num(stage.min_cuda)}",
-        *(["vms_enabled=true"] if stage.vm else []),
+        *([f"cuda_vers>={_num(stage.min_cuda)}"] if stage.min_cuda >= SEARCH_CUDA_FLOOR else []),
+        *([] if stage.vm is None else [f"vms_enabled={str(stage.vm).lower()}"]),
         *stage.extra_query,
     ]
     return " ".join(terms)
@@ -99,8 +106,10 @@ def offer_problems(stage: Stage, offer: Offer, max_dph: float | None) -> list[st
         problems.append(f"CUDA {offer.cuda:g} < {stage.min_cuda:g}")
     if offer.disk_space < stage.disk_gb:
         problems.append(f"disk_space {offer.disk_space:g} GB < {stage.disk_gb} GB")
-    if stage.vm and offer.vms_enabled is not True:
+    if stage.vm is True and offer.vms_enabled is not True:
         problems.append("the machine does not run VMs (vms_enabled is not true)")
+    if stage.vm is False and offer.vms_enabled is True:
+        problems.append("the machine is set up for VMs and the stage says vm = false")
     if max_dph is not None and offer.dph > max_dph:
         problems.append(f"${offer.dph:.4f}/h is above --max-dph ${max_dph:.4f}/h")
     return problems

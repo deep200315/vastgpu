@@ -22,6 +22,8 @@ from vastgpu.schemas.project import PairStage, ProjectConfig
 from vastgpu.schemas.records import InstanceState
 
 MODEL, RUNNER = INSTANCE_ID, 7835611
+# The first line ssh-keygen writes; no key material.
+KEY_HEADER = b"-----BEGIN OPENSSH PRIVATE KEY-----"  # pragma: allowlist secret
 PAIR_TOML = """\
 project = "p2"
 remote_dir = "/workspace/p2"
@@ -238,7 +240,7 @@ def test_happy_path(pair: Fake) -> None:
     assert model_files["authorized_keys"].startswith(b"ssh-ed25519 ")
     assert b"vastgpu-pair p2-tbench" in model_files["authorized_keys"]
     assert set(runner_files) == {"id_ed25519", "known_hosts"}
-    assert runner_files["id_ed25519"].startswith(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+    assert runner_files["id_ed25519"].startswith(KEY_HEADER)
     assert runner_files["known_hosts"] == (pair.home / "known_hosts" / str(MODEL)).read_bytes()
     assert runner_files["known_hosts"].startswith(b"[ssh2281.vast.ai]:10882 ssh-ed25519")
     assert not any("PRIVATE KEY" in arg for call in pair.ssh_calls() for arg in call)

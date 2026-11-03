@@ -114,3 +114,28 @@ def test_run_all_on_a_vm_moves_files_over_ssh(vm: Fake) -> None:
     assert "warning: results path 'profiles' did not come back" in result.output
     up, down = vm.ledger_lines()
     assert (up["kind"], up["vm"], down["kind"]) == ("up", True, "down")
+
+
+@pytest.mark.unit
+def test_vm_false_keeps_vm_machines_out_and_unset_allows_both() -> None:
+    """`vm = false` is explicit: searches add vms_enabled=false (the real search honoured it,
+    2026-11-03: 43 of 43 offers false) and offers set up for VMs are refused."""
+    out = vastai.Output(stdout=(FIXTURES / "synthetic_offers_vm.json").read_text(), stderr="")
+    vm_machine, plain = vastai.parse_offers(out)
+    data = tomllib.loads(
+        PROJECT_TOML.replace('gpu_names = ["H100_SXM"]', 'gpu_names = ["RTX_6000Ada"]').replace(
+            "min_gpu_ram_gb = 80", "min_gpu_ram_gb = 40"
+        )
+    )
+    unset = ProjectConfig.model_validate(data).vast_stage("kernels")
+    data["stage"][0]["vm"] = False
+    container = ProjectConfig.model_validate(data).vast_stage("kernels")
+    assert unset.vm is None
+    assert "vms_enabled" not in stage_query(unset, "RTX_6000Ada")
+    assert offer_problems(unset, vm_machine, 1.5) == offer_problems(unset, plain, 1.5) == []
+    assert container.vm is False
+    assert "vms_enabled=false" in stage_query(container, "RTX_6000Ada").split()
+    assert offer_problems(container, plain, 1.5) == []
+    assert offer_problems(container, vm_machine, 1.5) == [
+        "the machine is set up for VMs and the stage says vm = false"
+    ]

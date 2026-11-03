@@ -146,10 +146,11 @@ class Stage(_StageChecks):
     max_hours: PositiveFloat
     extra_query: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
-    # A KVM virtual machine instead of a Docker container: for workloads that need Docker,
-    # systemd or similar inside the instance. Searches add vms_enabled=true; SSH is the only
-    # way in, and files move with scp because `vastai copy` cannot copy paths of a VM.
-    vm: bool = False
+    # true: a KVM virtual machine instead of a Docker container, for workloads that need
+    # Docker, systemd or similar inside the instance (searches add vms_enabled=true; SSH is
+    # the only way in). false: a container on a machine that is not set up for VMs (searches
+    # add vms_enabled=false). Unset: either kind of machine.
+    vm: bool | None = None
 
     @field_validator("gpu_names")
     @classmethod
