@@ -45,8 +45,13 @@ class InstanceState(Tolerant):
     num_gpus: int | None = None
     vm: bool = False  # a KVM virtual machine (stage vm = true), not a container
     pair: str | None = None  # the paired stage's label when rented as one side of a pair
+    # The stage's watchdog: "instance" (onstart) or "mac" (a process on this Mac, whose pid
+    # `down` stops once the instance is gone). A str, so another version's value still reads.
+    watchdog: str = "instance"
+    watchdog_pid: int | None = None
     dph: float | None = None  # real dph_total, once read back from the instance
-    # When the watchdog destroys the instance, read from its log once it armed.
+    # When the watchdog destroys the instance: read from its log once it armed, or for a Mac
+    # watchdog, create + max_hours.
     deadline_utc: AwareDatetime | None = None
     git_commit: str | None = None  # set by push
     extra_commits: dict[str, str] = Field(default_factory=dict)  # repo dir name -> sha
@@ -69,6 +74,28 @@ class UpRecord(Versioned):
     num_gpus: int | None = None
     vm: bool = False
     pair: str | None = None  # the paired stage's label when rented as one side of a pair
+    watchdog: str = "instance"  # "mac" when a process on this Mac destroys it (0.11.0)
+
+    @classmethod
+    def open(cls, state: InstanceState, dph: float) -> "UpRecord":
+        return cls(
+            label=state.label,
+            project=state.project,
+            stage=state.stage,
+            project_dir=state.project_dir,
+            instance_id=state.instance_id,
+            offer_id=state.offer_id,
+            dph=dph,
+            started_at=state.started_at,
+            max_hours=state.max_hours,
+            max_dph=state.max_dph,
+            image=state.image,
+            gpu_name=state.gpu_name,
+            num_gpus=state.num_gpus,
+            vm=state.vm,
+            pair=state.pair,
+            watchdog=state.watchdog,
+        )
 
 
 class DownRecord(Versioned):

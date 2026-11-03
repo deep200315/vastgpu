@@ -153,6 +153,11 @@ class Stage(_StageChecks):
     # the only way in). false: a container on a machine that is not set up for VMs (searches
     # add vms_enabled=false). Unset: either kind of machine.
     vm: bool | None = None
+    # Who destroys the instance at max_hours. "instance": the onstart watchdog inside it (a VM's
+    # needs the owner's destroy-only key). "mac": a detached process on this Mac with the owner's
+    # own vastai login, for vm stages only; the instance is then protected only while this Mac
+    # is on and online (core/mac_watchdog.py).
+    watchdog: Literal["instance", "mac"] = "instance"
     # Bandwidth is billed per GB on top of dph, at each host's own price (inet_down_cost /
     # inet_up_cost in offers): a real RTX 4090 run paid $0.61 in bandwidth against $0.14 of GPU
     # time. What the stage expects to move (images, wheels, models in; results out) prices it
@@ -199,6 +204,11 @@ class Stage(_StageChecks):
             )
         if kvm and not self.vm:
             raise ValueError(f"stage {self.name}: {self.image!r} is a VM image; set vm = true")
+        if self.watchdog == "mac" and not self.vm:
+            raise ValueError(
+                f'stage {self.name}: watchdog = "mac" is for vm stages; a container\'s own '
+                f"watchdog destroys it with the key vast.ai gives every container"
+            )
         return self
 
 

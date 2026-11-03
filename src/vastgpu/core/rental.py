@@ -2,18 +2,20 @@
 
 import contextlib
 import shlex
+import shutil
 import signal
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
 
 from vastgpu.config import Settings
-from vastgpu.core import billing, remote, vastai, watchdog
+from vastgpu.core import billing, mac_watchdog, remote, vastai, watchdog
 from vastgpu.core.clock import Clock, SystemClock
+from vastgpu.core.mac_watchdog import ProcessWatcher, Watcher
 from vastgpu.core.project import (
     bandwidth_usd,
     estimate_usd,
@@ -57,6 +59,7 @@ class Ctx:
     settings: Settings
     store: Store
     clock: Clock = field(default_factory=SystemClock)
+    watcher: Watcher = field(default_factory=ProcessWatcher)
 
     def stage(self, name: str) -> Stage:
         return get_stage(self.config, name)
@@ -180,7 +183,8 @@ def plan_up(
         )
     if cheapest == (offer_id is not None):
         raise VastgpuError("give exactly one of --offer and --cheapest")
-    if stage.vm:  # before renting anything: its watchdog cannot arm without the key
+    mac = stage.watchdog == "mac"
+    if stage.vm and not mac:  # before renting anything: its watchdog cannot arm without the key
         watchdog.read_key(ctx.store.watchdog_key_path)
     existing = ctx.store.read_state(label)
     if existing is not None:
@@ -208,7 +212,11 @@ def plan_up(
         say(
             f"cost estimate: ${first.dph:.4f}/h x {hours:g} h = ${first.dph * hours:.2f}, the "
             f"most this rental can cost in GPU and disk time before the watchdog destroys it "
-            f"(its clock starts when it arms, a few minutes after create)"
+            + (
+                "(its clock starts at create)"
+                if mac
+                else "(its clock starts when it arms, a few minutes after create)"
+            )
         )
         say(_bandwidth_line(stage, first))
     else:
@@ -218,7 +226,26 @@ def plan_up(
             f"the instance's real price and GPU are checked before anything runs"
         )
         say(f"cost ceiling: ${max_dph:.4f}/h (--max-dph) x {hours:g} h = ${max_dph * hours:.2f}")
+    if mac:
+        say(mac_preamble(stage, hours))
     return Plan(stage, label, hours, max_dph, candidates)
+
+
+def mac_preamble(stage: Stage, hours: float) -> str:
+    caffeinate = shutil.which("caffeinate")
+    return (
+        f"watchdog: on this Mac, not in the instance. Stage {stage.name} is protected ONLY "
+        f"WHILE THIS MAC IS ON AND ONLINE: a process here destroys the instance {hours:g} h "
+        f"after create, with your own vastai login. If this Mac is off, asleep or offline "
+        f"at that time, it destroys the instance only once the Mac is back; until then the "
+        f"instance bills. "
+        + (
+            "caffeinate -i keeps the Mac from idle sleep until then (closing the lid still "
+            "sleeps it)."
+            if caffeinate
+            else "There is no caffeinate here, so nothing keeps this machine awake."
+        )
+    )
 
 
 def _bandwidth_line(stage: Stage, offer: Offer) -> str:
@@ -241,7 +268,12 @@ def create(ctx: Ctx, plan: Plan, pair: str | None = None) -> tuple[InstanceState
     stage, label = plan.stage, plan.label
     ctx.store.ensure()
     onstart = ctx.store.tmp_dir / f"onstart-{label}.sh"
-    onstart.write_text(watchdog.render(label, plan.hours, vm=bool(stage.vm)))
+    mac = stage.watchdog == "mac"
+    onstart.write_text(
+        watchdog.render_none(label)
+        if mac
+        else watchdog.render(label, plan.hours, vm=bool(stage.vm))
+    )
     for n, candidate in enumerate(plan.candidates, start=1):
         chosen_id = candidate[0]
         say(f"creating instance from offer {chosen_id} ({stage.image}, {stage.disk_gb} GB disk)")
@@ -281,10 +313,33 @@ def create(ctx: Ctx, plan: Plan, pair: str | None = None) -> tuple[InstanceState
         num_gpus=offer.num_gpus if offer else None,
         vm=bool(stage.vm),
         pair=pair,
+        watchdog=stage.watchdog,
     )
     ctx.store.write_state(state)
     say(f"created instance {instance_id} ({label}); state: {ctx.store.state_path(label)}")
+    if mac:
+        state = _start_mac_watchdog(ctx, state)
     return state, offer is None
+
+
+def _start_mac_watchdog(ctx: Ctx, state: InstanceState) -> InstanceState:
+    """Right after create, as billing starts there: the Mac watchdog, its pid and deadline in
+    the state file. If it does not start, the instance is destroyed at once."""
+    deadline = state.started_at + timedelta(hours=state.max_hours)
+    try:
+        pid = ctx.watcher.start(ctx.store, state, deadline)
+    except (VastgpuError, OSError) as e:
+        warn(f"{e}; destroying instance {state.instance_id}")
+        destroy_and_close(ctx, state, f"up failed: {e}")
+        raise
+    state = state.model_copy(update={"watchdog_pid": pid, "deadline_utc": deadline})
+    ctx.store.write_state(state)
+    log = mac_watchdog.log_path(ctx.store, state.label, state.instance_id)
+    say(
+        f"Mac watchdog started (pid {pid}): it destroys instance {state.instance_id} at "
+        f"{utc(deadline)} unless down does first; log: {log}"
+    )
+    return state
 
 
 def fail_up(ctx: Ctx, state: InstanceState, error: BaseException) -> None:
@@ -357,25 +412,7 @@ def _check_gpu(ctx: Ctx, state: InstanceState, inst: Instance) -> InstanceState:
 def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
     state = state.model_copy(update={"dph": dph})
     ctx.store.write_state(state)
-    ctx.store.append(
-        UpRecord(
-            label=state.label,
-            project=state.project,
-            stage=state.stage,
-            project_dir=state.project_dir,
-            instance_id=state.instance_id,
-            offer_id=state.offer_id,
-            dph=dph,
-            started_at=state.started_at,
-            max_hours=state.max_hours,
-            max_dph=state.max_dph,
-            image=state.image,
-            gpu_name=state.gpu_name,
-            num_gpus=state.num_gpus,
-            vm=state.vm,
-            pair=state.pair,
-        )
-    )
+    ctx.store.append(UpRecord.open(state, dph))
     return state
 
 
@@ -409,6 +446,13 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
         say(f"waiting: status {inst.status}")
         ctx.clock.sleep(poll)
 
+    if state.watchdog == "mac":
+        _wait_ssh(ctx, state, arm_timeout)
+        say(
+            f"SSH answers. The Mac watchdog (pid {state.watchdog_pid}) destroys instance "
+            f"{state.instance_id} at {utc(state.deadline_utc)}. Next: push, run, pull, down."
+        )
+        return state
     say("running; waiting for SSH and the watchdog's armed line")
     probe = watchdog.armed_probe(state.max_hours)
     deadline = ctx.clock.monotonic() + arm_timeout
@@ -448,6 +492,23 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
         f"{state.max_hours:g} h. Next: push, run, pull, down."
     )
     return state
+
+
+def _wait_ssh(ctx: Ctx, state: InstanceState, timeout: float) -> None:
+    """For a Mac-watched VM: SSH answers (nothing inside it arms)."""
+    deadline = ctx.clock.monotonic() + timeout
+    say("running; waiting for SSH (the watchdog is on this Mac)")
+    while True:
+        try:
+            code, _, err = remote.ssh_capture(ctx.ssh(state, "true"), timeout=60)
+            if code == 0:
+                return
+            last = f"ssh exited {code}: {err.strip()[-200:] or 'no message'}"
+        except VastaiError as e:
+            last = str(e)
+        if ctx.clock.monotonic() > deadline:
+            raise VastgpuError(f"no SSH after {timeout:.0f}s ({last})")
+        ctx.clock.sleep(ctx.settings.poll_seconds)
 
 
 def _deliver_credentials(ctx: Ctx, state: InstanceState) -> None:
@@ -501,6 +562,12 @@ def destroy_and_close(ctx: Ctx, state: InstanceState, reason: str) -> DownRecord
     with contextlib.suppress(vastai.NotFound):
         vastai.destroy_instance(state.instance_id)
     _wait_gone(ctx, state.instance_id)
+    if state.watchdog_pid is not None:  # only now: a failed destroy leaves it watching
+        if ctx.watcher.stop(state):
+            say(f"stopped the Mac watchdog (pid {state.watchdog_pid})")
+        current = ctx.store.read_state(state.label)
+        if current is None or current.instance_id != state.instance_id:
+            return _closed_by_watchdog(ctx, state)  # it reached the deadline first
     ctx.store.clear_state(state.label)
     if state.dph is None:
         warn(
@@ -511,6 +578,16 @@ def destroy_and_close(ctx: Ctx, state: InstanceState, reason: str) -> DownRecord
     record = DownRecord.close(state, state.dph, ctx.clock.now(), reason)
     ctx.store.append(record)
     return record
+
+
+def _closed_by_watchdog(ctx: Ctx, state: InstanceState) -> DownRecord | None:
+    say(f"the Mac watchdog destroyed instance {state.instance_id} and closed it in the ledger")
+    downs = [
+        r
+        for r in ctx.store.records()
+        if isinstance(r, DownRecord) and r.instance_id == state.instance_id
+    ]
+    return downs[-1] if downs else None
 
 
 def down(ctx: Ctx, stage_name: str, reason: str = "down") -> DownRecord | None:
@@ -790,4 +867,11 @@ def final_down(ctx: Ctx, stage_name: str, label: str, code: int) -> int:
         f"INSTANCE MAY STILL BE RUNNING AND BILLING: run "
         f"`vastgpu --project {ctx.project_dir} down --stage {stage_name}` now"
     )
+    state = ctx.store.read_state(label)
+    if state is not None and state.watchdog_pid is not None:
+        warn(
+            f"The Mac watchdog (pid {state.watchdog_pid}) is still watching: it destroys "
+            f"instance {state.instance_id} at {utc(state.deadline_utc)} while this Mac is on "
+            f"and online"
+        )
     return code or 1

@@ -79,8 +79,30 @@ def test_check_reports_the_watchdog_key_for_vm_stages(fake: Fake) -> None:
     assert "watchdog key" not in fake.invoke("check").output  # no VM stage here
     fake.write_toml(VM_TOML)
     missing = fake.invoke("check")
-    assert "FAIL  watchdog key for VM stages: a VM stage's watchdog needs" in missing.output
+    assert "FAIL  watchdog key for VM stages kernels: a VM stage's watchdog needs" in (
+        missing.output
+    )
+    assert "stage kernels: watchdog inside the instance (onstart)" in missing.output
+    fake.watchdog_key(text="")  # a 0-byte file, as a failed `vastai create api-key` leaves
+    assert "FAIL  watchdog key for VM stages kernels:" in fake.invoke("check").output
     fake.watchdog_key()
     present = fake.invoke("check")
-    assert "ok    watchdog key for VM stages:" in present.output
+    assert "ok    watchdog key for VM stages kernels:" in present.output
     assert WATCHDOG_KEY not in present.output
+
+
+@pytest.mark.integration
+def test_check_prints_each_stages_watchdog_and_a_mac_one_needs_no_key(fake: Fake) -> None:
+    from tests.test_mac_watchdog import MAC_TOML
+
+    fake.write_toml(MAC_TOML)
+    result = fake.invoke("check")
+    assert result.exit_code == 1  # only for the API key this fake home lacks
+    assert (
+        "stage kernels: watchdog on this Mac (the instance is protected only while this Mac "
+        "is on and online)" in result.output
+    )
+    assert "watchdog key" not in result.output
+    assert [ln for ln in result.output.splitlines() if ln.startswith("FAIL")] == [
+        "FAIL  no API key: run `vastai set api-key <key>` in your own terminal"
+    ]

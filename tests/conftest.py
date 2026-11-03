@@ -10,7 +10,7 @@ on their PYTHONPATH). In-process commands run on a fake clock, so polling never 
 import json
 import os
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +22,9 @@ from typer.testing import CliRunner, Result
 from tests.netguard.sitecustomize import GUARDS
 from vastgpu import cli
 from vastgpu.cli import app
+from vastgpu.core.store import Store
+from vastgpu.core.vastai import VastgpuError
+from vastgpu.schemas.records import InstanceState
 
 TIERS = ("unit", "integration", "e2e", "live")
 NETGUARD_DIR = Path(__file__).parent / "netguard"
@@ -70,6 +73,31 @@ class FakeClock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.elapsed += seconds
+
+
+@dataclass
+class FakeWatcher:
+    """Stands in for the Mac watchdog (watchdog = "mac") in in-process tests: it records what
+    it is asked and starts no process. The e2e tests in test_mac_watchdog.py run the real one."""
+
+    pid: int = 4242
+    fail: str | None = None  # start raises VastgpuError(fail)
+    starts: list[tuple[str, int, datetime]] = field(default_factory=list)
+    stops: list[int] = field(default_factory=list)
+    on_stop: Callable[[InstanceState], None] | None = None
+
+    def start(self, store: Store, state: InstanceState, deadline: datetime) -> int:
+        if self.fail is not None:
+            raise VastgpuError(self.fail)
+        self.starts.append((state.label, state.instance_id, deadline))
+        return self.pid + len(self.starts) - 1
+
+    def stop(self, state: InstanceState) -> bool:
+        assert state.watchdog_pid is not None
+        self.stops.append(state.watchdog_pid)
+        if self.on_stop is not None:
+            self.on_stop(state)
+        return True
 
 
 @pytest.fixture
@@ -153,6 +181,7 @@ class Fake:
     scenario_path: Path
     clock: FakeClock
     env: dict[str, str] = field(default_factory=dict)
+    watcher: FakeWatcher = field(default_factory=FakeWatcher)
 
     def scenario(self, **changes: Any) -> None:
         data = {**DEFAULT_SCENARIO, **changes}
@@ -219,6 +248,7 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         scenario_path=tmp_path / "scenario.json",
         clock=clock,
     )
+    monkeypatch.setattr(cli, "WATCHER", f.watcher)  # no in-process test starts a real one
     f.state.mkdir()
     f.kaggle_state.mkdir()
     f.scenario()

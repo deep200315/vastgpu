@@ -13,7 +13,7 @@ A paired stage rents two vast.ai instances as one: a model box that serves on it
 and a runner that reaches it through an ssh tunnel, so several cheap GPUs can stand in for one
 expensive one. See "Paired stages" below.
 
-Version 0.10.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.11.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
@@ -25,7 +25,9 @@ out, and leaves out the `cuda_vers` search terms below 12 that vast.ai answers w
 0.9.0 arms a VM's watchdog with the owner's destroy-only key, since a VM has no
 `CONTAINER_API_KEY`, 0.10.0 records what vast.ai really billed, bandwidth and storage included,
 prices bandwidth into offers and `--cheapest`, and reads ledgers written by any vastgpu
-version).
+version, 0.11.0 lets a VM stage be watched from the owner's Mac instead, with `watchdog =
+"mac"`, as vast.ai would not create the destroy-only key). 0.11.0 only adds: a project that
+leaves `watchdog` out behaves exactly as on 0.10.0.
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -62,13 +64,13 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 
 | Command | What it does |
 | --- | --- |
-| `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` exists; `gpu/vastai.toml` validates. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
+| `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` exists; `gpu/vastai.toml` validates; which watchdog each stage uses, the destroy-only key for the VM stages whose watchdog is inside (named), and `caffeinate` when a stage's is on this Mac. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
 | `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, VM (vms_enabled), location. For a paired stage, each side's list. |
 | `up --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | Rents one instance: the offer given, or with `--cheapest` the cheapest offer that fits the stage and `--max-dph` right now. Details below. |
 | `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar HEAD` streamed into `ssh ... 'mkdir -p <remote_dir> && tar -xf - -C <remote_dir>'`. The instance needs only `tar`. A failure prints ssh's exit code and stderr. Records the SHAs in the state file. |
 | `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
 | `pull --stage S` | For each results path, `ssh ... 'cd <remote_dir> && tar -cf - -- <path>'` into a temp file, unpacked into the project with Python's `tarfile` (the `data` filter: no absolute paths, nothing outside the project). A missing path is a warning with ssh's exit code and tar's message. |
-| `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. For a paired stage, both sides that are recorded, each even if the other fails. |
+| `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. Then, and only then, it stops a Mac watchdog (a failed destroy leaves it watching). For a paired stage, both sides that are recorded, each even if the other fails. |
 | `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Ends with the ledger line (dph x hours) and then what vast.ai billed (see "Billed cost"). |
 | `run-all --stage P --cheapest --model-max-dph X --runner-max-dph Y --max-cost Z [--max-hours H] --yes` | A paired stage: both sides rented, model then runner run, both pulled, both destroyed on every exit path. See "Paired stages". |
 | `ledger [--json] [--reconcile [--days 14]]` | Every rental: start, end, label, instance, offer, real $/h, hours, cost at dph, and, once read, what vast.ai billed and its bandwidth part, with totals. `--reconcile` first reads the invoices for the rentals closed in the last `--days` days and records any bill that is new or changed. Open rentals (an `up` with no `down`) are flagged with `!!! OPEN RENTAL` and the exact `down` command. |
@@ -92,12 +94,16 @@ All take `--project <dir>` before the command; every stage command takes `--stag
    search, and if vast.ai refuses that one (an HTTP 4xx, so nothing was created), the next
    cheapest, up to 3.
 3. Prints the estimate: `dph x max_hours`, the most this rental can cost before the watchdog
-   destroys it (the watchdog's clock starts when it arms, a few minutes after create). For an
-   offer the search did not show, `--max-dph x max_hours` instead.
+   destroys it (the watchdog's clock starts when it arms, a few minutes after create; a Mac
+   watchdog's at create). For an offer the search did not show, `--max-dph x max_hours`
+   instead. A stage with `watchdog = "mac"` also prints that it is protected only while this
+   Mac is on and online.
 4. Refuses without `--yes`.
 5. `vastai create instance <id> --image <img> --disk <GB> --ssh --direct --label <project>-<stage>
    --cancel-unavail --onstart <file> --raw` and takes the id from `new_contract`. The state file
-   is written at once, so a crash still leaves a record for `down`.
+   is written at once, so a crash still leaves a record for `down`. A stage with `watchdog =
+   "mac"` starts its Mac watchdog right here (see "Mac watchdog"); if it does not start, the
+   instance is destroyed at once.
 6. Polls `show instance`. The first answer gives the **real** price (`dph_total`/`dph`): it is
    written to the ledger (`up` record) and, if above `--max-dph`, the instance is destroyed at once.
    `exited`, `unknown` or `offline` also destroy it (the docs say these never reach running).
@@ -106,7 +112,8 @@ All take `--project <dir>` before the command; every stage command takes `--stag
    armed within `VASTGPU_ARM_TIMEOUT_S` (default 900 s) fails it then. Either way, before
    destroying, `up` copies the watchdog log, `df -h` and where `curl`, `wget`, `python3` and
    `apt-get` are into `$VASTGPU_HOME/logs/<label>-<instance>-up-failed-<time>.log` and prints its
-   last 40 lines (ssh, 90 s at most).
+   last 40 lines (ssh, 90 s at most). A Mac-watched VM has nothing to arm: `up` waits only for
+   SSH to answer (`VASTGPU_VM_ARM_TIMEOUT_S`), and destroys it if it never does.
 
 Any failure or Ctrl-C after create destroys the instance and closes its ledger entry.
 
@@ -245,6 +252,51 @@ docs.vast.ai virtual-machines page, read 2026-11-03).
   both values (2026-11-03, RTX 4090: `vms_enabled=false` gave 43 offers, all false;
   `vms_enabled=true` gave 5, all true).
 
+### Mac watchdog (`watchdog = "mac"`)
+
+vast.ai refused to create the destroy-only key three times (HTTP 401 "not authorized to create
+an API key with these permissions", 2026-11-03), so a VM stage can opt into a watchdog that runs
+on the owner's Mac instead, with the owner's own vastai login:
+
+```toml
+vm = true
+watchdog = "mac"   # default "instance": the onstart watchdog; "mac" is for vm stages only
+```
+
+**The instance is then protected only while this Mac is on and online.** `up`, `run-all` and
+`check` say so. Without the field nothing changes: a VM stage still refuses to rent when the key
+file is missing or empty.
+
+- **Start.** Right after create (billing starts there), vastgpu starts `caffeinate -i <python>
+  -P -m vastgpu.core.mac_watchdog --home ... --label ... --instance ... --deadline ...` in a new
+  session, so it outlives run-all crashing and the terminal closing, and waits until it logs
+  that it is watching. Its pid and the deadline (create + max_hours) go in the state file; the
+  state file and the ledger's `up` record carry `watchdog: "mac"`; the run's
+  `VASTGPU_DEADLINE_UTC` is that deadline. The VM's onstart is a comment: nothing inside arms,
+  and no key is handed over. `up` waits only for SSH.
+- **Wait.** It sleeps to the deadline a minute at a time against the wall clock: monotonic time
+  stands still while a Mac sleeps, so after a sleep past the deadline it destroys as soon as the
+  Mac wakes. `caffeinate -i` keeps the Mac from idle sleep until then, but not from the sleep
+  the owner asks for (closing the lid, the Apple menu). macOS caffeinate keeps the pid it was
+  started as for the watcher and forks itself beside it, holding the assertion on the watcher's
+  behalf (seen with `ps` and `pmset -g assertions`, 2026-11-04); both share one process group.
+- **Destroy.** At the deadline it sends `vastai destroy instance <id> -y` until `vastai show
+  instance` confirms the instance is gone. Any error (no network, vast.ai down) is retried after
+  10 s, doubling to 5 min, for as long as it takes: it never gives up while the instance may be
+  billing, and never loops without a wait. An instance that is already gone is not destroyed.
+- **Record.** Then it writes the ledger `down` record (reason `mac watchdog: deadline <UTC>`)
+  and clears the state file, unless vastgpu closed the rental first. It logs every step to
+  `$VASTGPU_HOME/logs/<label>-<instance>-mac-watchdog.log`. It never sees a key: the `vastai`
+  CLI reads the owner's login itself.
+- **Stop.** `down`, the end of run-all and a failed `up` stop it, after the instance is
+  confirmed gone, so a down that fails leaves it watching. Stopping checks with `ps` that the
+  pid is still this instance's watcher (not a process that reused the pid), sends SIGTERM to the
+  group, and waits; the watcher finishes a ledger write it began. If the deadline came first,
+  `down` finds the rental closed and writes no second record.
+
+In a paired stage, each side has its own: E's A100 model box keeps the watchdog inside it, and
+its VM runner uses the Mac's.
+
 ### Kaggle stages (`backend = "kaggle"`)
 
 Free GPUs within the account's weekly quota, for stages that fit Kaggle's machines. Uploading
@@ -362,7 +414,8 @@ pair = { model = "tbench-model", runner = "tbench-runner", port = 8000 }
 1. Searches both sides and picks each one's cheapest fitting offer under its own max-dph. It
    prints both ceilings (max-dph x max-hours) and refuses, before renting anything, when they
    add up to more than `--max-cost`.
-2. Creates both, then waits for each to run and arm its own watchdog, so they boot together. If
+2. Creates both, then waits for each to run and arm its own watchdog, so they boot together (a
+   side with `watchdog = "mac"` starts its Mac watchdog at create and waits only for SSH). If
    either fails (vast.ai refuses the create, a dead status, a watchdog that does not arm), both
    are destroyed at once, with diagnostics from the side that failed.
 3. Pushes the code to both, then makes a throwaway ed25519 keypair in a private temp folder
@@ -428,8 +481,10 @@ On each side of a paired stage, also:
   record kind it does not know is kept and left out of the sums. Only a line that is not JSON,
   or lacks a field every version writes, is an error. Versions before 0.10.0 refuse any
   unknown field, so run every project's vastgpu at 0.10.0 or later.
-- `instances/<label>.json`: the current instance for a project+stage.
+- `instances/<label>.json`: the current instance for a project+stage (with a Mac watchdog's
+  pid).
 - `logs/<label>-<instance>-<time>.log`: `run` output.
+- `logs/<label>-<instance>-mac-watchdog.log`: a Mac watchdog's steps, timestamped.
 - `known_hosts/<instance>`: one ssh known_hosts file per instance (vast.ai reuses host:port pairs).
 - `watchdog_api_key`: the owner's destroy-only key for VM watchdogs (mode 600; see "VM
   stages"). vastgpu only reads it, to hand it to a VM over ssh.
@@ -534,7 +589,7 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
 ## Tests
 
 `make check` runs the format check, lint, mypy over `src` and `tests`, the tests with branch
-coverage of `src/vastgpu/core` (floor 80%, now 89%) and a detect-secrets scan of every tracked
+coverage of `src/vastgpu/core` (floor 80%, now 90%) and a detect-secrets scan of every tracked
 file. It passes from a fresh clone in a clean shell and never touches the network.
 
 - **Fakes.** A fake `vastai` (`tests/fakes/vastai`) placed first on PATH replays the fixtures
@@ -547,8 +602,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 99 unit,
-  105 integration, 5 e2e, 4 live, 29 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 108 unit,
+  116 integration, 8 e2e, 4 live, 29 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
@@ -558,6 +613,17 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   (SIGTERM, then SIGKILL) and reaped, and a process that outlives it, the fake ssh included,
   fails the test. The watchdog script runs on a closed PATH of fakes (`curl`, `apt-get`, `sleep`, and
   `date`), so it never reaches vast.ai.
+- **Mac watchdog.** The watcher runs on a fake clock against a fake vast.ai client: it sleeps
+  to create + max_hours a minute at a time, destroys at once after a Mac slept through the
+  deadline, leaves an instance that is already gone alone, retries errors at 10 s doubling to
+  5 min, and destroys nothing once stopped. In-process CLI tests use a fake watcher
+  (`vastgpu.cli.WATCHER`), so none starts a process: no key needed, the watcher started at
+  create, stopped only after the destroy (and not after a failed one), no second ledger record
+  when the deadline came first, a pair whose runner alone is watched from the Mac. Three e2e
+  tests run the real detached process against the fake `vastai`: one destroys the instance after
+  the process that started it has exited, one is stopped with its caffeinate, and the installed
+  `vastgpu run-all` starts one and stops it at the end. Any watcher that outlives its test is
+  killed and fails it.
 - **Contract tests** parse every vast.ai answer shape vastgpu relies on, including both
   field-name variants and the shapes it must refuse. No real vast.ai call has been recorded, so
   every fixture is synthetic; `tests/fixtures/README.md` lists each with its source, and a test

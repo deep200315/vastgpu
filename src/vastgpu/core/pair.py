@@ -8,7 +8,8 @@ run-all on a paired stage:
    before renting anything when the two ceilings (max-dph x max-hours each) add up to more
    than --max-cost.
 2. Creates both before waiting for either, so they boot together, then waits for each to run
-   and arm its own watchdog. If either fails, both are destroyed.
+   and arm its own watchdog (a side with `watchdog = "mac"` starts its Mac watchdog at create
+   and waits only for SSH). If either fails, both are destroyed.
 3. Makes a throwaway ed25519 keypair for this run (never the owner's key), authorises its
    public key on the model box, and gives the private key, with the model box's host key as
    this Mac recorded it, to the runner only.

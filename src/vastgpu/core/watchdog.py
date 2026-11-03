@@ -119,6 +119,15 @@ def render(label: str, max_hours: float, *, vm: bool = False, cred_dir: str = CR
     return script
 
 
+def render_none(label: str) -> str:
+    """The onstart script of a stage with `watchdog = "mac"`: no watchdog runs inside (the
+    VM has no key to destroy itself with); a process on the Mac destroys it (mac_watchdog)."""
+    return (
+        f"#!/bin/bash\n# vastgpu: {label} has no watchdog inside; vastgpu's Mac watchdog "
+        f"destroys it.\n"
+    )
+
+
 ARMED, WAITING, NOT_ARMED = "armed", "waiting", "not-armed"
 
 

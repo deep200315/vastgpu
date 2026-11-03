@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -11,6 +12,7 @@ import typer
 from vastgpu.config import Settings
 from vastgpu.core import billing, kaggle, kaggle_run, pair, rental, vastai, watchdog
 from vastgpu.core.clock import Clock, SystemClock
+from vastgpu.core.mac_watchdog import ProcessWatcher, Watcher
 from vastgpu.core.project import (
     CONFIG_PATH,
     SEARCH_CUDA_FLOOR,
@@ -25,6 +27,8 @@ from vastgpu.schemas.project import KaggleStage, PairStage, Stage
 
 # The one clock every command uses; tests replace it with a fake one.
 CLOCK: Clock = SystemClock()
+# What starts and stops Mac watchdogs (watchdog = "mac"); tests replace it with a fake one.
+WATCHER: Watcher = ProcessWatcher()
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -83,7 +87,7 @@ def _ctx(ctx: typer.Context) -> Ctx:
         config = load_project(project_dir)
     except VastgpuError as e:
         fail(str(e))
-    return Ctx(project_dir, config, settings, Store(settings.home), CLOCK)
+    return Ctx(project_dir, config, settings, Store(settings.home), CLOCK, WATCHER)
 
 
 def _stages_or_none(ctx: typer.Context) -> list[object]:
@@ -153,13 +157,33 @@ def check(
                 else "key check failed: unexpected output from vastai show instances",
             )
 
-    if any(isinstance(st, Stage) and st.vm for st in _stages_or_none(ctx)):
+    vast_stages = [st for st in _stages_or_none(ctx) if isinstance(st, Stage)]
+    for st in vast_stages:
+        typer.echo(
+            f"      stage {st.name}: watchdog "
+            + (
+                "on this Mac (the instance is protected only while this Mac is on and online)"
+                if st.watchdog == "mac"
+                else "inside the instance (onstart)"
+            )
+        )
+    need_key = [st.name for st in vast_stages if st.vm and st.watchdog == "instance"]
+    if need_key:
         store = Store(Settings().home)
+        which = f"watchdog key for VM stages {', '.join(need_key)}"
         try:
             watchdog.read_key(store.watchdog_key_path)
-            line(True, f"watchdog key for VM stages: {store.watchdog_key_path} (mode 600)")
+            line(True, f"{which}: {store.watchdog_key_path} (mode 600)")
         except VastgpuError as e:
-            line(False, f"watchdog key for VM stages: {e}")
+            line(False, f"{which}: {e}")
+    if any(st.watchdog == "mac" for st in vast_stages):
+        found = shutil.which("caffeinate")
+        line(
+            found is not None or sys.platform != "darwin",
+            f"caffeinate at {found} (keeps this Mac from idle sleep while a Mac watchdog waits)"
+            if found
+            else "no caffeinate: nothing keeps this machine awake while a Mac watchdog waits",
+        )
 
     for tool, why in (("ssh", "push, run and pull: tar streams over it"),):
         found = shutil.which(tool)

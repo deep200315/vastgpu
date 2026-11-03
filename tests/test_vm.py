@@ -154,6 +154,11 @@ def test_a_vm_stage_needs_the_watchdog_key_before_renting(vm: Fake) -> None:
     result = vm.invoke(*UP, "--yes")
     assert "readable by others (mode 640)" in result.output
     assert vm.calls_named("create") == []
+    vm.watchdog_key(text="")  # 0 bytes, as a refused `vastai create api-key` leaves it
+    result = vm.invoke(*UP, "--yes")
+    assert result.exit_code == 1
+    assert "must hold the key alone, on one line" in result.output
+    assert vm.calls_named("create") == [] and vm.watcher.starts == []
 
 
 @pytest.mark.integration
