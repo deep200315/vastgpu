@@ -23,7 +23,7 @@ def with_stage(**changes: Any) -> dict[str, Any]:
 @pytest.mark.unit
 def test_example_config_is_valid() -> None:
     config = ProjectConfig.model_validate(base())
-    stage = config.stage("kernels")
+    stage = config.vast_stage("kernels")
     assert config.label("kernels") == "p2-kernels"
     assert stage.gpu_names == ["H100_SXM"]
     assert stage.env == {"K4_EXAMPLE": "1"}

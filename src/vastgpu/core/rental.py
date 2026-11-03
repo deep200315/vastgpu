@@ -13,7 +13,13 @@ from types import FrameType
 from vastgpu.config import Settings
 from vastgpu.core import remote, vastai, watchdog
 from vastgpu.core.clock import Clock, SystemClock
-from vastgpu.core.project import fill_env, get_stage, offer_problems, stage_query
+from vastgpu.core.project import (
+    fill_env,
+    get_any_stage,
+    get_stage,
+    offer_problems,
+    stage_query,
+)
 from vastgpu.core.store import Store
 from vastgpu.core.vastai import VastaiError, VastgpuError
 from vastgpu.schemas.project import ProjectConfig, Stage
@@ -49,7 +55,7 @@ class Ctx:
         return get_stage(self.config, name)
 
     def label(self, stage: str) -> str:
-        self.stage(stage)
+        get_any_stage(self.config, stage)  # any backend: the name must exist
         return self.config.label(stage)
 
     def known_hosts(self, instance_id: int) -> Path:

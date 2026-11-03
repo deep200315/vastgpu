@@ -1,7 +1,8 @@
 """vastgpu's home: the append-only ledger, per-label state files, logs."""
 
 import os
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -11,10 +12,14 @@ from vastgpu.schemas.records import (
     LEDGER_RECORD,
     DownRecord,
     InstanceState,
+    KaggleRecord,
+    KaggleRunState,
     LedgerSummary,
     Rental,
     UpRecord,
 )
+
+Record = UpRecord | DownRecord | KaggleRecord
 
 
 class Store:
@@ -25,9 +30,11 @@ class Store:
         self.logs_dir = self.home / "logs"
         self.tmp_dir = self.home / "tmp"
         self.known_hosts_dir = self.home / "known_hosts"
+        self.kaggle_dir = self.home / "kaggle"
 
     def ensure(self) -> None:
-        for d in (self.instances_dir, self.logs_dir, self.tmp_dir, self.known_hosts_dir):
+        dirs = (self.instances_dir, self.logs_dir, self.tmp_dir, self.known_hosts_dir)
+        for d in (*dirs, self.kaggle_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     # state files -------------------------------------------------------------
@@ -54,16 +61,40 @@ class Store:
     def clear_state(self, label: str) -> None:
         self.state_path(label).unlink(missing_ok=True)
 
+    # Kaggle run state ----------------------------------------------------------
+
+    def kaggle_path(self, label: str) -> Path:
+        return self.kaggle_dir / f"{label}.json"
+
+    def read_kaggle(self, label: str) -> KaggleRunState | None:
+        path = self.kaggle_path(label)
+        if not path.exists():
+            return None
+        try:
+            return KaggleRunState.model_validate_json(path.read_text())
+        except ValidationError as e:
+            raise VastgpuError(f"{path} is corrupt; fix or remove it by hand:\n{e}") from None
+
+    def write_kaggle(self, state: KaggleRunState) -> None:
+        self.ensure()
+        path = self.kaggle_path(state.label)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(state.model_dump_json(indent=2) + "\n")
+        os.replace(tmp, path)
+
+    def clear_kaggle(self, label: str) -> None:
+        self.kaggle_path(label).unlink(missing_ok=True)
+
     # ledger ------------------------------------------------------------------
 
-    def append(self, record: UpRecord | DownRecord) -> None:
+    def append(self, record: Record) -> None:
         self.ensure()
         with self.ledger_path.open("a") as f:
             f.write(record.model_dump_json() + "\n")
             f.flush()
             os.fsync(f.fileno())
 
-    def records(self) -> list[UpRecord | DownRecord]:
+    def records(self) -> list[Record]:
         if not self.ledger_path.exists():
             return []
         out = []
@@ -77,7 +108,9 @@ class Store:
         return out
 
 
-def summarize(records: list[UpRecord | DownRecord], now: datetime) -> LedgerSummary:
+def summarize(
+    records: Sequence[Record], now: datetime, kaggle_weekly_quota_hours: float = 30.0
+) -> LedgerSummary:
     downs = {r.instance_id: r for r in records if isinstance(r, DownRecord)}
     rentals = []
     for up in (r for r in records if isinstance(r, UpRecord)):
@@ -104,10 +137,15 @@ def summarize(records: list[UpRecord | DownRecord], now: datetime) -> LedgerSumm
         )
     closed = [r for r in rentals if not r.open]
     still_open = [r for r in rentals if r.open]
+    kaggle = [r for r in records if isinstance(r, KaggleRecord)]
+    week_ago = now - timedelta(days=7)
     return LedgerSummary(
         rentals=rentals,
         closed_hours=sum(r.hours for r in closed),
         closed_cost=sum(r.cost for r in closed),
         open_count=len(still_open),
         open_cost_so_far=sum(r.cost for r in still_open),
+        kaggle_runs=kaggle,
+        kaggle_hours_last_7_days=sum(r.hours for r in kaggle if r.ended_at >= week_ago),
+        kaggle_weekly_quota_hours=kaggle_weekly_quota_hours,
     )

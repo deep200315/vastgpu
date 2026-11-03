@@ -5,6 +5,12 @@ vast.ai. Each project describes its GPU stages in `gpu/vastai.toml`. `vastgpu` f
 rents it with a watchdog that destroys it after a deadline, ships committed code, runs the stage
 over ssh, brings the results back, destroys the instance, and records what it really cost.
 
+A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the official
+`kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
+and the output comes back with the hours it used. See "Kaggle stages" below.
+
+Version 0.3.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend).
+
 ## Spend rule (from `../VASTAI.md`)
 
 > Creating an instance is a purchase. Only the owner runs `vastgpu up` / `vastgpu run-all`, or a
@@ -159,6 +165,66 @@ docs.vast.ai virtual-machines page, read 2026-11-03).
   per-instance known_hosts file and batch options as `ssh`.
 - The state file and the ledger's `up` record carry `vm: true`.
 
+### Kaggle stages (`backend = "kaggle"`)
+
+Free GPUs within the account's weekly quota, for stages that fit Kaggle's machines. Uploading
+code is an external action, so `push` and `run-all` refuse without `--yes`, and only the owner
+runs them. vastgpu never reads `~/.kaggle`: the `kaggle` CLI uses the owner's own login.
+
+```toml
+[[stage]]
+name = "tbench"
+description = "..."
+backend = "kaggle"
+machine_shape = "NvidiaTeslaT4"      # GPU T4 x2; also NvidiaL4, NvidiaL4X1, NvidiaTeslaA100, NvidiaH100, NvidiaRtxPro6000
+enable_internet = true               # required, stated: kaggle-cli's code defaults it to true, its docs say false
+timeout_hours = 3.0                  # kaggle kernels push --timeout (seconds)
+setup = "bash gpu/setup.sh"
+run = "bash gpu/run_all.sh"
+results = ["results"]
+env = { COST = "{dph}" }             # {dph} is 0; {instance_id} and {offer_id} are empty; {gpu_name} is the shape
+after_pull = "uv run runlog validate-all results"   # optional, run locally after pull
+```
+
+The machine shapes are the GPU ones kaggle-cli's `docs/kernels.md` lists ("Accelerators
+available as of Sep 2026"); it notes that some are only for certain competitions or admins.
+Set `VASTGPU_KAGGLE_USER` to the Kaggle username: it names the dataset and kernel.
+
+| Command | What it does |
+| --- | --- |
+| `push --stage S --yes` | Refuses a dirty tree, then `git archive HEAD` of the project and its extra repos into one folder with `dataset-metadata.json`, and `kaggle datasets create` (first time; never `--public`) or `kaggle datasets version -m "<project> @ <sha>"`. It polls `kaggle datasets status --format json` until the new version is `ready` (`VASTGPU_KAGGLE_DATASET_TIMEOUT_S`, 1800 s), then `kaggle kernels push -p <dir> -t <timeout_hours x 3600>` with a private script kernel (`kernel-metadata.json`: `is_private`, `enable_gpu`, `enable_internet`, `machine_shape`, `dataset_sources`). State goes to `$VASTGPU_HOME/kaggle/<label>.json`. |
+| `status --stage S` | `kaggle kernels status`: QUEUED, RUNNING, COMPLETE, ERROR, CANCEL_REQUESTED, CANCEL_ACKNOWLEDGED or NEW_SCRIPT, with Kaggle's failure message. |
+| `pull --stage S` | Refuses until the kernel is COMPLETE, ERROR or CANCEL_ACKNOWLEDGED, then `kaggle kernels output -p <tmp> -o` and copies each results path into the project, keeps the kernel log in `$VASTGPU_HOME/logs/`, writes a `kaggle` ledger record, clears the state, and runs `after_pull` if any results came back. Exits with the stage's exit code (1 if unknown) or after_pull's failure. |
+| `run-all --stage S --yes` | push, then `status` every `VASTGPU_KAGGLE_POLL_SECONDS` (60) until done or `timeout_hours` plus `VASTGPU_KAGGLE_QUEUE_TIMEOUT_S` (3600 s), then pull. Ctrl-C only stops watching: the kernel keeps running on Kaggle and can be pulled later. |
+
+The kernel runs `vastgpu_run.py` (written by `vastgpu/core/kaggle_script.py`): it finds each
+archive by name under `/kaggle/input` (the mount layout is not documented, so it searches),
+unpacks it under the temp dir at its `remote_dir`, runs `( setup ) && ( run )` with the
+`VASTGPU_*` variables (`VASTGPU_PROVIDER=kaggle`, `VASTGPU_LABEL`, `VASTGPU_KERNEL`,
+`VASTGPU_MACHINE_SHAPE`, `VASTGPU_GPU_NAME`, `VASTGPU_GIT_COMMIT`, `VASTGPU_EXTRA_COMMITS`; no
+instance id or price, since nothing is rented) and the stage env, copies the results paths into
+`/kaggle/working`, and writes `vastgpu-exit.json` with the stage's exit code. It always exits 0,
+so the output can be pulled even when the stage fails.
+
+The ledger's `kaggle` record holds the kernel and its version, the dataset and its version, the
+shape, the commits, start (push) and end (the script's own end time), the hours between them,
+Kaggle's final status and the stage's exit code. Those hours are wall-clock, so queueing counts:
+an upper bound on the quota used. `vastgpu ledger` sums the last 7 days against an assumed
+30 h weekly quota (`VASTGPU_KAGGLE_WEEKLY_GPU_HOURS`): Kaggle's docs state none. Kaggle's own
+numbers come from `kaggle quota` (used, remaining and total GPU hours, and when it refreshes).
+
+Facts from the kaggle 2.2.5 source (`kaggle/cli.py`, `kaggle/api/kaggle_api_extended.py`,
+`kagglesdk`), cited in `vastgpu/core/kaggle.py`: the CLI exits 1 on API errors, but a refused
+dataset upload prints `Dataset creation error: ...` and exits 0, so vastgpu requires the success
+line (and refuses any answer that says the dataset is public); `kernels status` prints
+`<id> has status "KernelWorkerStatus.<NAME>"`; `kernels output` saves the log as
+`<kernel-slug>.log`; `datasets status --format json` prints the status and version number.
+
+Not confirmed until the first real run: where Kaggle mounts the dataset (hence the search),
+the temp dir's size (a project with torch needs several GB), whether a session's quota counts
+queue time, and whether Kaggle unpacks an uploaded `.tar.gz` (the script needs it packed; if it
+comes unpacked, the archive is not found and `vastgpu-exit.json` says so).
+
 ## Environment on the instance (`run`)
 
 The stage `env` (templates filled) plus, with these exact names:
@@ -253,16 +319,19 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
 ## Tests
 
 `make check` runs the format check, lint, mypy over `src` and `tests`, the tests with branch
-coverage of `src/vastgpu/core` (floor 80%, now 87%) and a detect-secrets scan of every tracked
+coverage of `src/vastgpu/core` (floor 80%, now 88%) and a detect-secrets scan of every tracked
 file. It passes from a fresh clone in a clean shell and never touches the network.
 
 - **Fakes.** A fake `vastai` (`tests/fakes/vastai`) placed first on PATH replays the fixtures
   in `tests/fixtures/` and logs its argv, so tests assert the exact commands. A fake `ssh` does
-  the same and can run the remote command locally. `HOME` is a temp folder, so the real
+  the same and can run the remote command locally; a fake `scp` serves VM stages. A fake
+  `kaggle` answers in the 2.2.5 CLI's shapes, keeps what was uploaded, and can run the
+  generated kernel script on the uploaded archives, so that script is tested end to end. No
+  test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 71 unit,
-  53 integration, 3 e2e, 3 live, 18 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 80 unit,
+  63 integration, 3 e2e, 3 live, 24 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

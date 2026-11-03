@@ -3,7 +3,7 @@
 import re
 import string
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -78,11 +78,62 @@ def env_placeholders(value: str) -> set[str]:
     return names
 
 
-class Stage(BaseModel):
+def check_stage_name(v: str) -> str:
+    if not SLUG.match(v):
+        raise ValueError(f"stage name {v!r} must be a slug (a-z, 0-9, '-')")
+    return v
+
+
+def check_results(v: list[str]) -> list[str]:
+    for item in v:
+        path = PurePosixPath(item)
+        if not item or path.is_absolute() or ".." in path.parts or str(path) == ".":
+            raise ValueError(f"results path {item!r} must be relative and without '..'")
+        if ":" in item:
+            raise ValueError(f"results path {item!r} must not contain ':'")
+    if len(set(v)) != len(v):
+        raise ValueError("results has duplicates")
+    return v
+
+
+def check_env(v: dict[str, str]) -> dict[str, str]:
+    for key, value in v.items():
+        if not ENV_NAME.match(key) or key.startswith("VASTGPU_"):
+            raise ValueError(f"env name {key!r} is invalid or uses the reserved VASTGPU_ prefix")
+        unknown = env_placeholders(value) - ENV_PLACEHOLDERS
+        if unknown:
+            allowed = ", ".join(f"{{{p}}}" for p in sorted(ENV_PLACEHOLDERS))
+            raise ValueError(f"env {key}: unknown placeholder(s) {sorted(unknown)}; use {allowed}")
+    return v
+
+
+class _StageChecks(BaseModel):
+    """Name, results and env rules every backend's stage shares."""
+
+    @field_validator("name", check_fields=False)
+    @classmethod
+    def _name(cls, v: str) -> str:
+        return check_stage_name(v)
+
+    @field_validator("results", check_fields=False)
+    @classmethod
+    def _results(cls, v: list[str]) -> list[str]:
+        return check_results(v)
+
+    @field_validator("env", check_fields=False)
+    @classmethod
+    def _env(cls, v: dict[str, str]) -> dict[str, str]:
+        return check_env(v)
+
+
+class Stage(_StageChecks):
+    """A stage rented on vast.ai (`backend = "vast"`, the default)."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: str
     description: str = Field(min_length=1)
+    backend: Literal["vast"] = "vast"
     gpu_names: list[str] = Field(min_length=1)
     num_gpus: PositiveInt
     min_gpu_ram_gb: PositiveFloat
@@ -100,13 +151,6 @@ class Stage(BaseModel):
     # way in, and files move with scp because `vastai copy` cannot copy paths of a VM.
     vm: bool = False
 
-    @field_validator("name")
-    @classmethod
-    def _slug(cls, v: str) -> str:
-        if not SLUG.match(v):
-            raise ValueError(f"stage name {v!r} must be a slug (a-z, 0-9, '-')")
-        return v
-
     @field_validator("gpu_names")
     @classmethod
     def _gpu_names(cls, v: list[str]) -> list[str]:
@@ -121,19 +165,6 @@ class Stage(BaseModel):
     @classmethod
     def _image(cls, v: str) -> str:
         return check_image_pinned(v)
-
-    @field_validator("results")
-    @classmethod
-    def _results(cls, v: list[str]) -> list[str]:
-        for item in v:
-            path = PurePosixPath(item)
-            if not item or path.is_absolute() or ".." in path.parts or str(path) == ".":
-                raise ValueError(f"results path {item!r} must be relative and without '..'")
-            if ":" in item:
-                raise ValueError(f"results path {item!r} must not contain ':'")
-        if len(set(v)) != len(v):
-            raise ValueError("results has duplicates")
-        return v
 
     @field_validator("extra_query")
     @classmethod
@@ -158,21 +189,42 @@ class Stage(BaseModel):
             raise ValueError(f"stage {self.name}: {self.image!r} is a VM image; set vm = true")
         return self
 
-    @field_validator("env")
-    @classmethod
-    def _env(cls, v: dict[str, str]) -> dict[str, str]:
-        for key, value in v.items():
-            if not ENV_NAME.match(key) or key.startswith("VASTGPU_"):
-                raise ValueError(
-                    f"env name {key!r} is invalid or uses the reserved VASTGPU_ prefix"
-                )
-            unknown = env_placeholders(value) - ENV_PLACEHOLDERS
-            if unknown:
-                allowed = ", ".join(f"{{{p}}}" for p in sorted(ENV_PLACEHOLDERS))
-                raise ValueError(
-                    f"env {key}: unknown placeholder(s) {sorted(unknown)}; use {allowed}"
-                )
-        return v
+
+# kaggle-cli docs/kernels.md, "Accelerators available as of Sep 2026" (GPU ones only; the TPU
+# shapes need other code). NvidiaTeslaT4 is "GPU T4 x2", Kaggle's default GPU.
+KAGGLE_GPU_SHAPES = (
+    "NvidiaTeslaT4",
+    "NvidiaL4",
+    "NvidiaL4X1",
+    "NvidiaTeslaA100",
+    "NvidiaH100",
+    "NvidiaRtxPro6000",
+)
+
+
+class KaggleStage(_StageChecks):
+    """A stage run as a private Kaggle script kernel (`backend = "kaggle"`), free within the
+    account's weekly GPU quota. The code goes up as a private dataset."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    description: str = Field(min_length=1)
+    backend: Literal["kaggle"]
+    machine_shape: Literal[KAGGLE_GPU_SHAPES]  # type: ignore[valid-type]
+    # Stated explicitly: kaggle-cli's code defaults it to true, its docs say false. Installing
+    # a project with uv needs it.
+    enable_internet: bool
+    timeout_hours: PositiveFloat  # `kaggle kernels push --timeout`, in seconds there
+    setup: str = Field(min_length=1)
+    run: str = Field(min_length=1)
+    results: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    # Run locally in the project dir after a successful pull, e.g. a runlog import or check.
+    after_pull: str | None = None
+
+
+AnyStage = Annotated[Stage | KaggleStage, Field(discriminator="backend")]
 
 
 class ExtraRepo(BaseModel):
@@ -205,8 +257,24 @@ class ProjectConfig(BaseModel):
 
     project: str
     remote_dir: str
-    stages: list[Stage] = Field(alias="stage", min_length=1)
+    stages: list[AnyStage] = Field(alias="stage", min_length=1)
     extra_repos: list[ExtraRepo] = Field(alias="extra_repo", default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_backend(cls, data: Any) -> Any:
+        """A stage without `backend` is a vast.ai stage, as before backends existed."""
+        if isinstance(data, dict):
+            for key in ("stage", "stages"):
+                if isinstance(data.get(key), list):
+                    data = {
+                        **data,
+                        key: [
+                            {"backend": "vast", **s} if isinstance(s, dict) else s
+                            for s in data[key]
+                        ],
+                    }
+        return data
 
     @field_validator("project")
     @classmethod
@@ -233,11 +301,17 @@ class ProjectConfig(BaseModel):
             raise ValueError(f"remote_dir values must be unique, got {dirs}")
         return self
 
-    def stage(self, name: str) -> Stage:
+    def stage(self, name: str) -> Stage | KaggleStage:
         for stage in self.stages:
             if stage.name == name:
                 return stage
         raise KeyError(name)
+
+    def vast_stage(self, name: str) -> Stage:
+        stage = self.stage(name)
+        if not isinstance(stage, Stage):
+            raise TypeError(f"stage {name!r} runs on {stage.backend}, not vast.ai")
+        return stage
 
     def label(self, stage: str) -> str:
         return f"{self.project}-{stage}"

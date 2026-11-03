@@ -6,7 +6,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from vastgpu.core.vastai import VastgpuError
-from vastgpu.schemas.project import ProjectConfig, Stage
+from vastgpu.schemas.project import KaggleStage, ProjectConfig, Stage
 from vastgpu.schemas.vast import Offer
 
 CONFIG_PATH = Path("gpu") / "vastai.toml"
@@ -29,12 +29,23 @@ def load_project(project_dir: Path) -> ProjectConfig:
         raise VastgpuError(f"{path} is invalid:\n{e}") from None
 
 
-def get_stage(config: ProjectConfig, name: str) -> Stage:
+def get_any_stage(config: ProjectConfig, name: str) -> Stage | KaggleStage:
     try:
         return config.stage(name)
     except KeyError:
         names = ", ".join(s.name for s in config.stages)
         raise VastgpuError(f"no stage {name!r} in vastai.toml (stages: {names})") from None
+
+
+def get_stage(config: ProjectConfig, name: str) -> Stage:
+    """A vast.ai stage; a Kaggle stage is refused with the commands it does take."""
+    stage = get_any_stage(config, name)
+    if isinstance(stage, KaggleStage):
+        raise VastgpuError(
+            f"stage {name!r} runs on Kaggle: use push, status, pull or run-all, "
+            f"not the vast.ai commands"
+        )
+    return stage
 
 
 def _num(x: float) -> str:
@@ -82,6 +93,6 @@ def offer_problems(stage: Stage, offer: Offer, max_dph: float | None) -> list[st
     return problems
 
 
-def fill_env(stage: Stage, values: dict[str, str]) -> dict[str, str]:
+def fill_env(stage: Stage | KaggleStage, values: dict[str, str]) -> dict[str, str]:
     """Fill {dph}, {instance_id}, ... in stage env values (names checked by the config)."""
     return {key: value.format_map(values) for key, value in stage.env.items()}

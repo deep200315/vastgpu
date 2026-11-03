@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Fake `kaggle` for tests. It never touches the network or ~/.kaggle.
+
+It appends its argv as one JSON line to $FAKE_KAGGLE_LOG, keeps what was uploaded under
+$FAKE_KAGGLE_STATE, and answers in the shapes of the kaggle 2.2.5 CLI (vastgpu/core/kaggle.py
+cites the source). Scenario keys in $FAKE_KAGGLE_SCENARIO (all optional):
+  dataset_exists     the code dataset exists before the first push (default false)
+  dataset_statuses   `datasets status` answers after an upload, served in order (last repeats)
+  create_output      replaces `datasets create`'s success line
+  kernel_statuses    `kernels status` answers, served in order (last repeats)
+  failure_message    printed after the status, as `Failure message: "..."`
+  output_files       {relative path: text} that `kernels output` writes
+FAKE_KAGGLE_RUN_SCRIPT=1 makes `kernels output` run the pushed vastgpu_run.py against the
+uploaded dataset, as Kaggle would, writing its output and log instead of output_files.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+with open(os.environ["FAKE_KAGGLE_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\n")
+state = Path(os.environ["FAKE_KAGGLE_STATE"])
+scenario = json.loads(Path(os.environ["FAKE_KAGGLE_SCENARIO"]).read_text())
+counters_path = state / "counters.json"
+counters = json.loads(counters_path.read_text()) if counters_path.exists() else {}
+
+
+def save() -> None:
+    counters_path.write_text(json.dumps(counters))
+
+
+def served(key: str, default: list[str]) -> str:
+    answers = scenario.get(key, default)
+    i = counters.get(key, 0)
+    counters[key] = i + 1
+    save()
+    return answers[min(i, len(answers) - 1)]
+
+
+def option(flag: str) -> str:
+    return argv[argv.index(flag) + 1]
+
+
+exists = counters.get("dataset_version", 1 if scenario.get("dataset_exists") else 0)
+
+if argv == ["--version"]:
+    print("Kaggle CLI 2.2.5")
+elif argv[:2] == ["datasets", "status"]:
+    if not exists:
+        sys.stderr.write("404 Client Error: Not Found for url\n")
+        sys.exit(1)
+    status = served("dataset_statuses", ["ready"])
+    print(json.dumps({"status": status, "current_version_number": exists}))
+elif argv[:2] in (["datasets", "create"], ["datasets", "version"]):
+    folder = Path(option("-p"))
+    counters["dataset_version"] = exists + 1
+    counters["dataset_statuses"] = 0
+    save()
+    shutil.copytree(folder, state / f"dataset-v{exists + 1}")
+    if argv[1] == "create":
+        print(scenario.get("create_output", "Your private Dataset is being created. Please "
+                           "check progress at https://www.kaggle.com/datasets/owner/x"))
+    else:
+        print("Dataset version is being created. Please check progress at "
+              "https://www.kaggle.com/datasets/owner/x")
+elif argv[:2] == ["kernels", "push"]:
+    folder = Path(option("-p"))
+    shutil.rmtree(state / "kernel", ignore_errors=True)
+    shutil.copytree(folder, state / "kernel")
+    counters["kernel_version"] = counters.get("kernel_version", 0) + 1
+    counters["kernel_statuses"] = 0
+    save()
+    print(f"Kernel version {counters['kernel_version']} successfully pushed.  Please check "
+          f"progress at https://www.kaggle.com/code/owner/x")
+elif argv[:2] == ["kernels", "status"]:
+    status = served("kernel_statuses", ["KernelWorkerStatus.COMPLETE"])
+    print(f'{argv[2]} has status "{status}"')
+    if scenario.get("failure_message"):
+        print(f'Failure message: "{scenario["failure_message"]}"')
+elif argv[:2] == ["kernels", "output"]:
+    out = Path(option("-p"))
+    out.mkdir(parents=True, exist_ok=True)
+    slug = argv[2].split("/")[1]
+    if os.environ.get("FAKE_KAGGLE_RUN_SCRIPT") == "1":
+        env = {
+            **os.environ,
+            "VASTGPU_KAGGLE_INPUT": str(state / f"dataset-v{exists}"),
+            "VASTGPU_KAGGLE_WORKING": str(out),
+            "VASTGPU_KAGGLE_BASE": str(state / "base"),
+        }
+        run = subprocess.run([sys.executable, str(state / "kernel" / "vastgpu_run.py")],
+                             env=env, capture_output=True, text=True, check=False)
+        (out / f"{slug}.log").write_text(run.stdout + run.stderr)
+    else:
+        for rel, text in scenario.get("output_files", {}).items():
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            (out / rel).write_text(text)
+else:
+    sys.stderr.write(f"fake kaggle: unsupported {argv}\n")
+    sys.exit(2)

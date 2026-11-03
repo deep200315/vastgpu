@@ -9,12 +9,13 @@ from typing import Annotated, NoReturn
 import typer
 
 from vastgpu.config import Settings
-from vastgpu.core import rental, vastai
+from vastgpu.core import kaggle, kaggle_run, rental, vastai
 from vastgpu.core.clock import Clock, SystemClock
-from vastgpu.core.project import CONFIG_PATH, load_project
+from vastgpu.core.project import CONFIG_PATH, get_any_stage, load_project
 from vastgpu.core.rental import Ctx
 from vastgpu.core.store import Store, summarize
 from vastgpu.core.vastai import VastaiError, VastgpuError
+from vastgpu.schemas.project import KaggleStage
 
 # The one clock every command uses; tests replace it with a fake one.
 CLOCK: Clock = SystemClock()
@@ -22,17 +23,30 @@ CLOCK: Clock = SystemClock()
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
-    help="Rent GPUs on vast.ai through the official vastai CLI, carefully.",
+    help="Rent GPUs on vast.ai, or run on Kaggle's free GPUs, through their official CLIs.",
 )
 
 StageOpt = Annotated[str, typer.Option("--stage", help="Stage name from gpu/vastai.toml.")]
 OfferOpt = Annotated[int, typer.Option("--offer", help="Offer id from `vastgpu offers`.")]
 MaxDphOpt = Annotated[float, typer.Option("--max-dph", help="Most $/hour you accept.")]
+VastOfferOpt = Annotated[
+    int | None, typer.Option("--offer", help="vast.ai stages: offer id from `vastgpu offers`.")
+]
+VastMaxDphOpt = Annotated[
+    float | None, typer.Option("--max-dph", help="vast.ai stages: most $/hour you accept.")
+]
 MaxHoursOpt = Annotated[
     float | None,
     typer.Option("--max-hours", help="Watchdog deadline; defaults to the stage's max_hours."),
 ]
 YesOpt = Annotated[bool, typer.Option("--yes", help="Confirm the purchase.")]
+UploadYesOpt = Annotated[
+    bool, typer.Option("--yes", help="Kaggle stages: confirm uploading code and starting a run.")
+]
+
+
+def _is_kaggle(c: Ctx, stage: str) -> bool:
+    return isinstance(_guard(lambda: get_any_stage(c.config, stage)), KaggleStage)
 
 
 def fail(msg: str) -> NoReturn:
@@ -127,8 +141,26 @@ def check(
     project_dir: Path = ctx.obj
     try:
         config = load_project(project_dir)
-        stages = ", ".join(s.name for s in config.stages)
+        stages = ", ".join(f"{s.name} ({s.backend})" for s in config.stages)
         line(True, f"{project_dir / CONFIG_PATH}: project {config.project}, stages {stages}")
+        if any(isinstance(s, KaggleStage) for s in config.stages):
+            try:
+                found = kaggle.version()
+                note = (
+                    ""
+                    if found == kaggle.CONFIRMED_VERSION
+                    else f" (vastgpu was checked against {kaggle.CONFIRMED_VERSION})"
+                )
+                line(True, f"kaggle {found} at {shutil.which('kaggle')}{note}")
+            except VastgpuError as e:
+                line(False, str(e))
+            user = Settings().kaggle_user
+            line(
+                user is not None,
+                f"Kaggle user {user}"
+                if user
+                else "VASTGPU_KAGGLE_USER is not set (your Kaggle username)",
+            )
     except VastgpuError as e:
         line(False, str(e))
     if not ok:
@@ -177,10 +209,24 @@ def up(
 
 
 @app.command()
-def push(ctx: typer.Context, stage: StageOpt) -> None:
-    """Ship committed code (git archive HEAD) of the project and its extra repos."""
+def push(ctx: typer.Context, stage: StageOpt, yes: UploadYesOpt = False) -> None:
+    """Ship committed code (git archive HEAD) of the project and its extra repos. On Kaggle:
+    upload it as a private dataset and start the stage's private kernel (needs --yes)."""
     c = _ctx(ctx)
-    _guard(lambda: rental.push(c, stage))
+    if _is_kaggle(c, stage):
+        _guard(lambda: kaggle_run.push(c, stage, yes))
+    else:
+        _guard(lambda: rental.push(c, stage))
+
+
+@app.command()
+def status(ctx: typer.Context, stage: StageOpt) -> None:
+    """Kaggle stages: the pushed kernel's status (QUEUED, RUNNING, COMPLETE, ERROR, ...)."""
+    c = _ctx(ctx)
+    if not _is_kaggle(c, stage):
+        fail("status is for Kaggle stages; for vast.ai see `vastgpu ledger`")
+    now = _guard(lambda: kaggle_run.status(c, stage))
+    typer.echo(now.status + (f" ({now.failure})" if now.failure else ""))
 
 
 @app.command()
@@ -192,8 +238,11 @@ def run(ctx: typer.Context, stage: StageOpt) -> None:
 
 @app.command()
 def pull(ctx: typer.Context, stage: StageOpt) -> None:
-    """Copy the stage's results paths back into the project."""
+    """Copy the stage's results paths back into the project. On Kaggle: download the finished
+    kernel's output, record it in the ledger and run the stage's after_pull."""
     c = _ctx(ctx)
+    if _is_kaggle(c, stage):
+        raise typer.Exit(_guard(lambda: kaggle_run.pull(c, stage)))
     _guard(lambda: rental.pull(c, stage))
 
 
@@ -208,13 +257,20 @@ def down(ctx: typer.Context, stage: StageOpt) -> None:
 def run_all(
     ctx: typer.Context,
     stage: StageOpt,
-    offer: OfferOpt,
-    max_dph: MaxDphOpt,
+    offer: VastOfferOpt = None,
+    max_dph: VastMaxDphOpt = None,
     max_hours: MaxHoursOpt = None,
     yes: YesOpt = False,
 ) -> None:
-    """up, push, run, pull, then down on every exit path."""
+    """vast.ai: up, push, run, pull, then down on every exit path (needs --offer, --max-dph).
+    Kaggle: push, wait for the kernel, pull."""
     c = _ctx(ctx)
+    if _is_kaggle(c, stage):
+        if offer is not None or max_dph is not None or max_hours is not None:
+            fail("--offer, --max-dph and --max-hours are for vast.ai stages")
+        raise typer.Exit(_guard(lambda: kaggle_run.run_all(c, stage, yes)))
+    if offer is None or max_dph is None:
+        fail("a vast.ai stage needs --offer and --max-dph")
     raise typer.Exit(_guard(lambda: rental.run_all(c, stage, offer, max_dph, max_hours, yes)))
 
 
@@ -223,8 +279,11 @@ def ledger(
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
 ) -> None:
     """Every rental with its real price, hours and cost. Open rentals are flagged."""
-    store = Store(Settings().home)
-    summary = _guard(lambda: summarize(store.records(), CLOCK.now()))
+    settings = Settings()
+    store = Store(settings.home)
+    summary = _guard(
+        lambda: summarize(store.records(), CLOCK.now(), settings.kaggle_weekly_gpu_hours)
+    )
     if as_json:
         typer.echo(summary.model_dump_json(indent=2))
     else:
@@ -243,6 +302,24 @@ def ledger(
             f"total: {closed} closed rental(s), {summary.closed_hours:.3f} h, "
             f"${summary.closed_cost:.2f}"
         )
+        if summary.kaggle_runs:
+            typer.echo("")
+            typer.echo(
+                f"{'start (UTC)':<16}  {'end (UTC)':<16}  {'label':<24} {'kaggle kernel':<34} "
+                f"{'shape':<16} {'status':<19} {'exit':>4} {'hours':>7}"
+            )
+            for k in summary.kaggle_runs:
+                typer.echo(
+                    f"{k.started_at:%Y-%m-%d %H:%M}  {k.ended_at:%Y-%m-%d %H:%M}  {k.label:<24} "
+                    f"{k.kernel + ' v' + str(k.kernel_version):<34} {k.machine_shape:<16} "
+                    f"{k.status:<19} {k.exit_code if k.exit_code is not None else '?':>4} "
+                    f"{k.hours:>7.3f}"
+                )
+            typer.echo(
+                f"Kaggle GPU hours, last 7 days: {summary.kaggle_hours_last_7_days:.2f} of an "
+                f"assumed {summary.kaggle_weekly_quota_hours:g} h weekly quota "
+                f"(VASTGPU_KAGGLE_WEEKLY_GPU_HOURS); `kaggle quota` shows Kaggle's own count"
+            )
     for r in summary.rentals:
         if r.open:
             typer.echo(

@@ -35,7 +35,7 @@ def vm(fake: Fake) -> Fake:
 
 @pytest.mark.unit
 def test_vm_stage_needs_a_kvm_image_and_a_kvm_image_needs_vm() -> None:
-    stage = ProjectConfig.model_validate(vm_stage()).stage("kernels")
+    stage = ProjectConfig.model_validate(vm_stage()).vast_stage("kernels")
     assert stage.vm
     assert stage_query(stage, "RTX_6000Ada").split()[-4:-3] == ["vms_enabled=true"]
     with pytest.raises(ValueError, match="needs a docker.io/vastai/kvm"):
@@ -44,7 +44,7 @@ def test_vm_stage_needs_a_kvm_image_and_a_kvm_image_needs_vm() -> None:
         ProjectConfig.model_validate(vm_stage(vm=False))
     with pytest.raises(ValueError, match="must not set 'vms_enabled'"):
         ProjectConfig.model_validate(vm_stage(extra_query=["vms_enabled=false"]))
-    container = ProjectConfig.model_validate(tomllib.loads(PROJECT_TOML)).stage("kernels")
+    container = ProjectConfig.model_validate(tomllib.loads(PROJECT_TOML)).vast_stage("kernels")
     assert not container.vm
     assert "vms_enabled" not in stage_query(container, "H100_SXM")
 
@@ -55,7 +55,7 @@ def test_offers_carry_vms_enabled_and_a_vm_stage_refuses_machines_without_it() -
     out = vastai.Output(stdout=(FIXTURES / "synthetic_offers_vm.json").read_text(), stderr="")
     yes, no = vastai.parse_offers(out)
     assert (yes.vms_enabled, no.vms_enabled) == (True, False)
-    stage = ProjectConfig.model_validate(vm_stage()).stage("kernels")
+    stage = ProjectConfig.model_validate(vm_stage()).vast_stage("kernels")
     assert offer_problems(stage, yes, 1.5) == []
     assert offer_problems(stage, no, 1.5) == [
         "the machine does not run VMs (vms_enabled is not true)"

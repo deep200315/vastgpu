@@ -10,7 +10,7 @@ from vastgpu.core.project import offer_problems, stage_query
 from vastgpu.core.vastai import Output, VastaiError
 from vastgpu.schemas.project import ProjectConfig
 
-STAGE = ProjectConfig.model_validate(tomllib.loads(PROJECT_TOML)).stage("kernels")
+STAGE = ProjectConfig.model_validate(tomllib.loads(PROJECT_TOML)).vast_stage("kernels")
 
 
 def fixture(name: str) -> Output:

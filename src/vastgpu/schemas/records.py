@@ -80,8 +80,55 @@ class DownRecord(BaseModel):
         )
 
 
-LedgerRecord = Annotated[UpRecord | DownRecord, Field(discriminator="kind")]
-LEDGER_RECORD: TypeAdapter[UpRecord | DownRecord] = TypeAdapter(LedgerRecord)
+class KaggleRunState(BaseModel):
+    """`kaggle/<label>.json`: the Kaggle kernel run `push` started and `pull` has not closed."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    project: str
+    stage: str
+    label: str
+    project_dir: str
+    kernel: str  # owner/kernel-slug
+    kernel_version: int
+    dataset: str  # owner/dataset-slug, private
+    dataset_version: int | None
+    machine_shape: str
+    timeout_hours: float
+    git_commit: str
+    extra_commits: dict[str, str] = Field(default_factory=dict)
+    pushed_at: AwareDatetime
+
+
+class KaggleRecord(BaseModel):
+    """One Kaggle kernel run, written by `pull`. Free in dollars; it spends GPU quota."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["kaggle"] = "kaggle"
+    label: str
+    project: str
+    stage: str
+    project_dir: str
+    kernel: str
+    kernel_version: int
+    dataset: str
+    dataset_version: int | None
+    machine_shape: str
+    git_commit: str
+    extra_commits: dict[str, str] = Field(default_factory=dict)
+    started_at: AwareDatetime  # when push started the kernel
+    ended_at: AwareDatetime  # when vastgpu first saw it finished
+    # Wall-clock hours from push to finish as vastgpu saw them: an upper bound on the GPU
+    # quota the session used (queueing counts here, perhaps not in Kaggle's count).
+    hours: float
+    status: str  # the final KernelWorkerStatus, e.g. COMPLETE
+    exit_code: int | None  # the stage's own exit code, from vastgpu-exit.json
+    missing_results: list[str] = Field(default_factory=list)
+
+
+LedgerRecord = Annotated[UpRecord | DownRecord | KaggleRecord, Field(discriminator="kind")]
+LEDGER_RECORD: TypeAdapter[UpRecord | DownRecord | KaggleRecord] = TypeAdapter(LedgerRecord)
 
 
 class Rental(BaseModel):
@@ -110,3 +157,7 @@ class LedgerSummary(BaseModel):
     closed_cost: float
     open_count: int
     open_cost_so_far: float
+    kaggle_runs: list[KaggleRecord] = Field(default_factory=list)
+    kaggle_hours_last_7_days: float = 0.0
+    # Assumed (VASTGPU_KAGGLE_WEEKLY_GPU_HOURS); `kaggle quota` shows the real one.
+    kaggle_weekly_quota_hours: float

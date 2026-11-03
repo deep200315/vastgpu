@@ -145,6 +145,9 @@ class Fake:
     vastai_log: Path
     ssh_log: Path
     scp_log: Path
+    kaggle_log: Path
+    kaggle_state: Path
+    kaggle_scenario_path: Path
     scenario_path: Path
     clock: FakeClock
     env: dict[str, str] = field(default_factory=dict)
@@ -167,6 +170,14 @@ class Fake:
         if not self.ssh_log.exists():
             return []
         return [json.loads(line) for line in self.ssh_log.read_text().splitlines()]
+
+    def kaggle_calls(self) -> list[list[str]]:
+        if not self.kaggle_log.exists():
+            return []
+        return [json.loads(line) for line in self.kaggle_log.read_text().splitlines()]
+
+    def kaggle_scenario(self, **values: Any) -> None:
+        self.kaggle_scenario_path.write_text(json.dumps(values))
 
     def scp_calls(self) -> list[list[str]]:
         if not self.scp_log.exists():
@@ -199,11 +210,16 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         vastai_log=tmp_path / "vastai-argv.jsonl",
         ssh_log=tmp_path / "ssh-argv.jsonl",
         scp_log=tmp_path / "scp-argv.jsonl",
+        kaggle_log=tmp_path / "kaggle-argv.jsonl",
+        kaggle_state=tmp_path / "fake-kaggle",
+        kaggle_scenario_path=tmp_path / "kaggle-scenario.json",
         scenario_path=tmp_path / "scenario.json",
         clock=clock,
     )
     f.state.mkdir()
+    f.kaggle_state.mkdir()
     f.scenario()
+    f.kaggle_scenario()
     make_repo(
         f.project,
         {
@@ -231,8 +247,21 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         "FAKE_VASTAI_SCENARIO": str(f.scenario_path),
         "FAKE_SSH_LOG": str(f.ssh_log),
         "FAKE_SCP_LOG": str(f.scp_log),
+        "FAKE_KAGGLE_LOG": str(f.kaggle_log),
+        "FAKE_KAGGLE_STATE": str(f.kaggle_state),
+        "FAKE_KAGGLE_SCENARIO": str(f.kaggle_scenario_path),
+        "VASTGPU_KAGGLE_POLL_SECONDS": "60",
+        "VASTGPU_KAGGLE_DATASET_TIMEOUT_S": "600",
+        "VASTGPU_KAGGLE_QUEUE_TIMEOUT_S": "600",
     }
-    for name in ("VAST_API_KEY", "XDG_CONFIG_HOME", "FAKE_SSH_EXIT", "FAKE_SSH_ARMED"):
+    for name in (
+        "VAST_API_KEY",
+        "XDG_CONFIG_HOME",
+        "FAKE_SSH_EXIT",
+        "FAKE_SSH_ARMED",
+        "VASTGPU_KAGGLE_USER",
+        "FAKE_KAGGLE_RUN_SCRIPT",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)

@@ -22,7 +22,7 @@ def test_installed_vastai_is_the_version_the_parsers_were_checked_against() -> N
 def test_real_offers_parse_with_the_offer_schema() -> None:
     import tomllib
 
-    stage = ProjectConfig.model_validate(tomllib.loads(PROJECT_TOML)).stage("kernels")
+    stage = ProjectConfig.model_validate(tomllib.loads(PROJECT_TOML)).vast_stage("kernels")
     offers = vastai.search_offers(stage_query(stage, "H100_SXM"), 3, stage.disk_gb)
     assert offers, "no H100 SXM offer matched; widen the query or try later"
     for offer in offers:
