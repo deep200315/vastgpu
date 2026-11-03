@@ -48,6 +48,10 @@ class Instance(BaseModel):
     label: str | None = None
     # "unloaded (released on destroy)" per the show-instance docs.
     cur_state: str | None = None
+    # The machine's GPU, as offers report it; checked after renting an offer that a search did
+    # not show (vast.ai samples offers differently on every search).
+    gpu_name: str | None = None
+    num_gpus: int | None = None
 
 
 class CreateResult(BaseModel):

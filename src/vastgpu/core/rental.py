@@ -24,7 +24,7 @@ from vastgpu.core.store import Store
 from vastgpu.core.vastai import VastaiError, VastgpuError
 from vastgpu.schemas.project import ProjectConfig, Stage
 from vastgpu.schemas.records import DownRecord, InstanceState, UpRecord
-from vastgpu.schemas.vast import Offer
+from vastgpu.schemas.vast import Instance, Offer
 
 # "if actual_status becomes exited, unknown, or offline it will never reach running"
 # (docs.vast.ai/api-reference/instances/show-instance, "Key Quirks").
@@ -102,35 +102,62 @@ def find_offers(ctx: Ctx, stage_name: str, limit: int) -> list[Offer]:
     return sorted(offers, key=lambda o: o.dph)[:limit]
 
 
-# How many offers per gpu_name the recheck reads before giving up on finding the chosen one.
+# How many offers per gpu_name a re-check or --cheapest reads.
 RECHECK_LIMIT = 200
+# How many of the cheapest fitting offers --cheapest tries when vast.ai refuses one.
+CHEAPEST_TRIES = 3
 
 
-def recheck_offer(stage: Stage, offer_id: int, max_dph: float) -> Offer:
-    """The chosen offer, searched for exactly as `offers` lists it (one search per gpu_name)
-    and picked out by id here: vast.ai's search answers [] to any query with an `id=` term."""
-    found = {
+def _search(stage: Stage) -> dict[int, Offer]:
+    """The offers the stage's query lists now, by id: the same searches `offers` runs. Never an
+    `id=` term: vast.ai's search answers [] to any query with one."""
+    return {
         o.id: o
         for name in stage.gpu_names
         for o in vastai.search_offers(stage_query(stage, name), RECHECK_LIMIT, stage.disk_gb)
     }
-    if offer_id not in found:
-        raise VastgpuError(
-            f"offer {offer_id} is gone: it is not among the {RECHECK_LIMIT} cheapest offers per "
-            f"gpu_name that the stage's query lists now (rented, removed, or no longer matching)"
-        )
-    problems = offer_problems(stage, found[offer_id], max_dph)
+
+
+def recheck_offer(stage: Stage, offer_id: int, max_dph: float) -> Offer | None:
+    """The chosen offer from a fresh search, checked against the stage and --max-dph; None when
+    this search's sample does not include it. vast.ai returns a different sample of offer ids on
+    every search (2026-11-03: two identical searches 1 s apart shared 19 of 39 ids, and one
+    machine came back under a new id), so a missing id does not mean a gone offer. Then create
+    decides (--cancel-unavail refuses a gone offer), and the instance itself is checked."""
+    offer = _search(stage).get(offer_id)
+    if offer is None:
+        return None
+    problems = offer_problems(stage, offer, max_dph)
     if problems:
         raise VastgpuError(f"offer {offer_id} does not fit: " + "; ".join(problems))
-    return found[offer_id]
+    return offer
+
+
+def cheapest_offers(stage: Stage, max_dph: float) -> list[Offer]:
+    """Every offer the stage's query lists now that fits the stage and --max-dph, cheapest first."""
+    found = sorted(_search(stage).values(), key=lambda o: o.dph)
+    return [o for o in found if not offer_problems(stage, o, max_dph)]
+
+
+def _rejected(e: VastaiError) -> bool:
+    """vast.ai answered the create with a client error: nothing was created."""
+    return e.status_code is not None and 400 <= e.status_code < 500
 
 
 # up -------------------------------------------------------------------------
 
 
 def up(
-    ctx: Ctx, stage_name: str, offer_id: int, max_dph: float, max_hours: float | None, yes: bool
+    ctx: Ctx,
+    stage_name: str,
+    offer_id: int | None,
+    max_dph: float,
+    max_hours: float | None,
+    yes: bool,
+    cheapest: bool = False,
 ) -> InstanceState:
+    """Rent one instance: the offer given, or with cheapest the cheapest fitting offer now
+    (trying the next ones when vast.ai refuses one)."""
     stage = ctx.stage(stage_name)
     label = ctx.label(stage_name)
     hours = stage.max_hours if max_hours is None else max_hours
@@ -140,6 +167,8 @@ def up(
         raise VastgpuError(
             f"--max-hours {hours:g} is above stage {stage.name}'s max_hours {stage.max_hours:g}"
         )
+    if cheapest == (offer_id is not None):
+        raise VastgpuError("give exactly one of --offer and --cheapest")
     existing = ctx.store.read_state(label)
     if existing is not None:
         raise VastgpuError(
@@ -148,58 +177,104 @@ def up(
             f"Run `vastgpu --project {ctx.project_dir} down --stage {stage.name}` first."
         )
 
-    offer = recheck_offer(stage, offer_id, max_dph)
-    say(
-        f"offer {offer.id}: {offer.num_gpus}x {offer.gpu_name}, ${offer.dph:.4f}/h "
-        f"(priced with {stage.disk_gb} GB disk), CUDA {offer.cuda:g}, {offer.geolocation or '?'}"
-    )
-    say(
-        f"cost estimate: ${offer.dph:.4f}/h x {hours:g} h = ${offer.dph * hours:.2f}, the most "
-        f"this rental can cost before the watchdog destroys it (its clock starts when it "
-        f"arms, a few minutes after create)"
-    )
+    candidates: list[tuple[int, Offer | None]]
+    if cheapest:
+        fitting = cheapest_offers(stage, max_dph)
+        if not fitting:
+            raise VastgpuError(f"no offer fits stage {stage.name} at <= ${max_dph:.4f}/h now")
+        candidates = [(o.id, o) for o in fitting[:CHEAPEST_TRIES]]
+    else:
+        assert offer_id is not None
+        candidates = [(offer_id, recheck_offer(stage, offer_id, max_dph))]
+    first_id, first = candidates[0]
+    if first is not None:
+        say(
+            f"offer {first.id}: {first.num_gpus}x {first.gpu_name}, ${first.dph:.4f}/h (priced "
+            f"with {stage.disk_gb} GB disk), CUDA {first.cuda:g}, {first.geolocation or '?'}"
+        )
+        say(
+            f"cost estimate: ${first.dph:.4f}/h x {hours:g} h = ${first.dph * hours:.2f}, the "
+            f"most this rental can cost before the watchdog destroys it (its clock starts when "
+            f"it arms, a few minutes after create)"
+        )
+    else:
+        say(
+            f"offer {first_id} is not in this search's sample (vast.ai samples offers "
+            f"differently on every search); renting it anyway: create refuses a gone offer, and "
+            f"the instance's real price and GPU are checked before anything runs"
+        )
+        say(f"cost ceiling: ${max_dph:.4f}/h (--max-dph) x {hours:g} h = ${max_dph * hours:.2f}")
     if not yes:
         raise VastgpuError("refusing to rent without --yes: creating an instance is a purchase")
 
     ctx.store.ensure()
     onstart = ctx.store.tmp_dir / f"onstart-{label}.sh"
     onstart.write_text(watchdog.render(label, hours))
-    say(f"creating instance from offer {offer_id} ({stage.image}, {stage.disk_gb} GB disk)")
-    try:
-        instance_id = vastai.create_instance(
-            offer_id, stage.image, stage.disk_gb, label, str(onstart)
-        )
-    except VastaiError as e:
-        if e.status_code is None:
-            raise VastgpuError(
-                f"{e}\nThe create may still have gone through: check `vastai show instances` "
-                f"for label {label} and destroy it if it is there."
-            ) from None
-        raise
+    for n, candidate in enumerate(candidates, start=1):
+        chosen_id = candidate[0]
+        say(f"creating instance from offer {chosen_id} ({stage.image}, {stage.disk_gb} GB disk)")
+        try:
+            instance_id = vastai.create_instance(
+                chosen_id, stage.image, stage.disk_gb, label, str(onstart)
+            )
+            break
+        except VastaiError as e:
+            if e.status_code is None:
+                raise VastgpuError(
+                    f"{e}\nThe create may still have gone through: check `vastai show "
+                    f"instances` for label {label} and destroy it if it is there."
+                ) from None
+            if _rejected(e) and n < len(candidates):
+                warn(f"vast.ai refused offer {chosen_id} ({e}); trying the next cheapest")
+                continue
+            if _rejected(e):
+                raise VastgpuError(
+                    f"vast.ai refused to create from offer {chosen_id}, so nothing was rented "
+                    f"(gone, or no longer rentable): {e}"
+                ) from None
+            raise
+    chosen_id, offer = candidate
     state = InstanceState(
         project=ctx.config.project,
         stage=stage.name,
         label=label,
         project_dir=str(ctx.project_dir),
         instance_id=instance_id,
-        offer_id=offer_id,
+        offer_id=chosen_id,
         started_at=ctx.clock.now(),
         max_dph=max_dph,
         max_hours=hours,
         image=stage.image,
-        gpu_name=offer.gpu_name,
-        num_gpus=offer.num_gpus,
+        gpu_name=offer.gpu_name if offer else None,
+        num_gpus=offer.num_gpus if offer else None,
         vm=stage.vm,
     )
     ctx.store.write_state(state)
     say(f"created instance {instance_id} ({label}); state: {ctx.store.state_path(label)}")
     try:
-        return _bring_up(ctx, state)
+        return _bring_up(ctx, state, verify_gpu=offer is None)
     except BaseException as e:
         warn(f"up failed: {e or type(e).__name__}; destroying instance {instance_id}")
         latest = ctx.store.read_state(label) or state
         _destroy_and_close(ctx, latest, f"up failed: {e or type(e).__name__}")
         raise
+
+
+def _check_gpu(ctx: Ctx, state: InstanceState, inst: Instance) -> InstanceState:
+    """For an offer no search showed: the instance must be the stage's GPU, and its count."""
+    stage = ctx.stage(state.stage)
+    names = {n.replace("_", " ") for n in stage.gpu_names}
+    if inst.gpu_name is None or inst.num_gpus is None:
+        warn("warning: the instance does not report its GPU, so it could not be checked")
+        return state
+    if inst.gpu_name not in names or inst.num_gpus != stage.num_gpus:
+        raise VastgpuError(
+            f"instance is {inst.num_gpus}x {inst.gpu_name}, not {stage.num_gpus}x of "
+            f"{sorted(names)}: the offer id named another machine"
+        )
+    state = state.model_copy(update={"gpu_name": inst.gpu_name, "num_gpus": inst.num_gpus})
+    ctx.store.write_state(state)
+    return state
 
 
 def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
@@ -226,7 +301,7 @@ def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
     return state
 
 
-def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
+def _bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> InstanceState:
     poll = ctx.settings.poll_seconds
     boot_timeout, arm_timeout = (
         (ctx.settings.vm_boot_timeout_s, ctx.settings.vm_arm_timeout_s)
@@ -239,6 +314,8 @@ def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
         if inst is None:
             raise VastgpuError(f"instance {state.instance_id} vanished while starting")
         if state.dph is None:
+            if verify_gpu:
+                state = _check_gpu(ctx, state, inst)
             state = _record_price(ctx, state, inst.dph)
             say(f"real price read back from the instance: ${inst.dph:.4f}/h")
             if inst.dph > state.max_dph:
@@ -472,7 +549,13 @@ def _last_down(ctx: Ctx, label: str, since: datetime) -> DownRecord | None:
 
 
 def run_all(
-    ctx: Ctx, stage_name: str, offer_id: int, max_dph: float, max_hours: float | None, yes: bool
+    ctx: Ctx,
+    stage_name: str,
+    offer_id: int | None,
+    max_dph: float,
+    max_hours: float | None,
+    yes: bool,
+    cheapest: bool = False,
 ) -> int:
     """up -> push -> run -> pull -> down. down runs on every exit path.
 
@@ -488,7 +571,7 @@ def run_all(
     try:
         ran = interrupted = False
         try:
-            up(ctx, stage_name, offer_id, max_dph, max_hours, yes)
+            up(ctx, stage_name, offer_id, max_dph, max_hours, yes, cheapest)
             push(ctx, stage_name)
             ran = True
             code = run(ctx, stage_name)

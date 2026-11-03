@@ -14,11 +14,16 @@ Scenario keys (all optional):
   stderr          {"<verb object>": fixture file}: print it on stderr instead of answering
   ssh_url         text for `ssh-url`
   remote_files    results paths that exist on the instance (pull creates them locally)
+  search_missing  offer ids every search leaves out
+  search_sample_seed  each search keeps a pseudo-random half of the offers (seeded by this and
+                  the call count), as vast.ai's searches return a different sample every time
+  create_rejects  offer ids create refuses with synthetic_error_offer_gone.json (400)
 """
 
 import json
-import re
 import os
+import random
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -52,7 +57,23 @@ if command == "search offers":
     if re.search(r"(^|\s)id\s*(=|==|!=|<|>|<=|>=|\s+in\s)", args[2]):
         print("[]")
     else:
-        emit(scenario["search"])
+        try:
+            offers = json.loads((fixtures / scenario["search"]).read_text())
+        except json.JSONDecodeError:
+            offers = None  # the not-JSON fixture: printed as it is
+        if isinstance(offers, list):
+            offers = [o for o in offers if o.get("id") not in scenario.get("search_missing", [])]
+            if "search_sample_seed" in scenario:
+                count_file = state / "search-count"
+                n = int(count_file.read_text()) if count_file.exists() else 0
+                count_file.write_text(str(n + 1))
+                rng = random.Random(scenario["search_sample_seed"] * 1000 + n)
+                offers = [o for o in offers if rng.random() < 0.5]
+            print(json.dumps(offers))
+        else:
+            emit(scenario["search"])
+elif command == "create instance" and int(args[2]) in scenario.get("create_rejects", []):
+    emit("synthetic_error_offer_gone.json", sys.stderr)
 elif command == "create instance":
     onstart = args[args.index("--onstart") + 1]
     shutil.copy(onstart, state / "onstart.sh")

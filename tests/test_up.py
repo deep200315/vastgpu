@@ -70,10 +70,16 @@ def test_the_fake_search_answers_an_id_term_as_vast_ai_does(fake: Fake) -> None:
 
 @pytest.mark.integration
 def test_refuses_vanished_offer(fake: Fake) -> None:
+    """Not in the search's sample, and create refuses it: nothing is rented."""
+    fake.scenario(create_rejects=[4242])
     result = fake.invoke("up", "--stage", "kernels", "--offer", "4242", "--max-dph", "9", "--yes")
     assert result.exit_code == 1
-    assert "offer 4242 is gone: it is not among" in result.output
-    assert fake.calls_named("create") == []
+    assert "not in this search's sample" in result.output
+    assert "vast.ai refused to create from offer 4242, so nothing was rented" in result.output
+    assert len(fake.calls_named("create")) == 1
+    assert fake.calls_named("destroy") == []
+    assert not fake.state_file().exists()
+    assert fake.ledger_lines() == []
 
 
 @pytest.mark.integration

@@ -40,6 +40,12 @@ MaxHoursOpt = Annotated[
     typer.Option("--max-hours", help="Watchdog deadline; defaults to the stage's max_hours."),
 ]
 YesOpt = Annotated[bool, typer.Option("--yes", help="Confirm the purchase.")]
+CheapestOpt = Annotated[
+    bool,
+    typer.Option(
+        "--cheapest", help="Rent the cheapest offer that fits the stage and --max-dph right now."
+    ),
+]
 UploadYesOpt = Annotated[
     bool, typer.Option("--yes", help="Kaggle stages: confirm uploading code and starting a run.")
 ]
@@ -198,14 +204,15 @@ def offers(
 def up(
     ctx: typer.Context,
     stage: StageOpt,
-    offer: OfferOpt,
     max_dph: MaxDphOpt,
+    offer: VastOfferOpt = None,
+    cheapest: CheapestOpt = False,
     max_hours: MaxHoursOpt = None,
     yes: YesOpt = False,
 ) -> None:
-    """Rent one instance for a stage (a purchase: needs --yes)."""
+    """Rent one instance for a stage (a purchase: needs --yes): --offer ID, or --cheapest."""
     c = _ctx(ctx)
-    _guard(lambda: rental.up(c, stage, offer, max_dph, max_hours, yes))
+    _guard(lambda: rental.up(c, stage, offer, max_dph, max_hours, yes, cheapest))
 
 
 @app.command()
@@ -258,20 +265,23 @@ def run_all(
     ctx: typer.Context,
     stage: StageOpt,
     offer: VastOfferOpt = None,
+    cheapest: CheapestOpt = False,
     max_dph: VastMaxDphOpt = None,
     max_hours: MaxHoursOpt = None,
     yes: YesOpt = False,
 ) -> None:
-    """vast.ai: up, push, run, pull, then down on every exit path (needs --offer, --max-dph).
-    Kaggle: push, wait for the kernel, pull."""
+    """vast.ai: up, push, run, pull, then down on every exit path (needs --max-dph, and --offer
+    or --cheapest). Kaggle: push, wait for the kernel, pull."""
     c = _ctx(ctx)
     if _is_kaggle(c, stage):
-        if offer is not None or max_dph is not None or max_hours is not None:
-            fail("--offer, --max-dph and --max-hours are for vast.ai stages")
+        if offer is not None or cheapest or max_dph is not None or max_hours is not None:
+            fail("--offer, --cheapest, --max-dph and --max-hours are for vast.ai stages")
         raise typer.Exit(_guard(lambda: kaggle_run.run_all(c, stage, yes)))
-    if offer is None or max_dph is None:
-        fail("a vast.ai stage needs --offer and --max-dph")
-    raise typer.Exit(_guard(lambda: rental.run_all(c, stage, offer, max_dph, max_hours, yes)))
+    if max_dph is None:
+        fail("a vast.ai stage needs --max-dph, and --offer or --cheapest")
+    raise typer.Exit(
+        _guard(lambda: rental.run_all(c, stage, offer, max_dph, max_hours, yes, cheapest))
+    )
 
 
 @app.command()

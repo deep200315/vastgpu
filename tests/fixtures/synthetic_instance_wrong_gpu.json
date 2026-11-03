@@ -1,0 +1,6 @@
+{"_synthetic": "hand-written for tests from docs.vast.ai shapes; not real vast.ai data",
+ "id": 7835610, "actual_status": "running", "intended_status": "running", "cur_state": "running",
+ "dph_total": 2.1, "dph_base": 2.0, "label": "p2-kernels", "machine_id": 5101,
+ "ssh_host": "ssh2281.vast.ai", "ssh_port": 10882, "public_ipaddr": "203.0.113.42",
+ "image_uuid": "nvidia/cuda:13.2.1-devel-ubuntu24.04", "start_date": 1793700000.5,
+ "extra_env": {}, "gpu_name": "A100 SXM4", "num_gpus": 1}

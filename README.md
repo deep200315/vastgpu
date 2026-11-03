@@ -9,10 +9,11 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.4.2 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.5.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
-the folders Kaggle unpacks uploads into).
+the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
+`--cheapest`).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -51,12 +52,12 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 | --- | --- |
 | `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` and `rsync` exist; `gpu/vastai.toml` validates. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
 | `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, VM (vms_enabled), location. |
-| `up --stage S --offer ID --max-dph X [--max-hours H] --yes` | Rents one instance. Details below. |
+| `up --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | Rents one instance: the offer given, or with `--cheapest` the cheapest offer that fits the stage and `--max-dph` right now. Details below. |
 | `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar.gz HEAD`, `vastai copy local:<tmp> C.<id>:/workspace/<file>`, unpack into its `remote_dir` over ssh. Records the SHAs in the state file. |
 | `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
 | `pull --stage S` | `vastai copy C.<id>:<remote_dir>/<path> local:<project>/<parent of path>` for each results path (see "copy nesting" below). A missing path is a warning. |
 | `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. |
-| `run-all --stage S --offer ID --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Prints the ledger line at the end. |
+| `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Prints the ledger line at the end. |
 | `ledger [--json]` | Every rental: start, end, label, instance, offer, real $/h, hours, cost, and the total. Open rentals (an `up` with no `down`) are flagged with `!!! OPEN RENTAL` and the exact `down` command. |
 
 ### What `up` does, in order
@@ -68,9 +69,18 @@ All take `--project <dir>` before the command; every stage command takes `--stag
    picks the offer out by id and checks gpu name, num_gpus, gpu RAM, CUDA, disk and
    `$/h <= --max-dph` on the answer itself. Never an `id=` term: vast.ai's search answers `[]`
    to any query with one (seen 2026-11-03 against a live offer), which blocked every `up` in
-   0.3.0.
+   0.3.0. If the id is not in this search's answer, `up` rents it anyway: vast.ai returns a
+   different sample of offer ids on every search (2026-11-03: two identical searches 1 s apart
+   shared 19 of 39 ids, and one machine came back under a new id), so a missing id does not mean
+   a gone offer. Create (with `--cancel-unavail`) refuses a gone offer and nothing is rented;
+   otherwise the real price must be within `--max-dph` and the instance's own `gpu_name` and
+   `num_gpus` must match the stage, or it is destroyed at once.
+   With `--cheapest` it rents the cheapest offer that fits the stage and `--max-dph` in a fresh
+   search, and if vast.ai refuses that one (an HTTP 4xx, so nothing was created), the next
+   cheapest, up to 3.
 3. Prints the estimate: `dph x max_hours`, the most this rental can cost before the watchdog
-   destroys it (the watchdog's clock starts when it arms, a few minutes after create).
+   destroys it (the watchdog's clock starts when it arms, a few minutes after create). For an
+   offer the search did not show, `--max-dph x max_hours` instead.
 4. Refuses without `--yes`.
 5. `vastai create instance <id> --image <img> --disk <GB> --ssh --direct --label <project>-<stage>
    --cancel-unavail --onstart <file> --raw` and takes the id from `new_contract`. The state file
@@ -350,7 +360,7 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
   stops at collection otherwise), and `contract` is added on top. `make test-counts`: 82 unit,
-  67 integration, 4 e2e, 3 live, 26 contract.
+  76 integration, 4 e2e, 3 live, 27 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

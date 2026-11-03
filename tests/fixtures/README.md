@@ -36,4 +36,8 @@ and change its provenance to `recorded <date>`.
 | `synthetic_instance_gone.json` | `show instance --raw` after destroy | `{"instances": null}`, read as gone | synthetic |
 | `synthetic_show_instances.json` | `show instances --raw` | a flat JSON list (`instances.py:1060-1063`) | synthetic |
 | `synthetic_error_401.json` | any call, bad key | `cli/main.py:54-64`: `{"error": true, ...}` on stderr, exit 0 | synthetic |
+| `synthetic_error_offer_gone.json` | `create instance` on an offer that is gone | an HTTP 400 error object in the shape of `cli/main.py:54-64`; the message is invented (vast.ai's wording for a gone offer is not documented) | synthetic |
+| `synthetic_offers_three.json` | `search offers --raw` | three offers: the cheapest too small (40 GB), then two that fit | synthetic |
+| `synthetic_instance_wrong_gpu.json` | `show instance --raw` | a running instance on another GPU than the stage's | synthetic |
+| `synthetic_instance_no_gpu_info.json` | `show instance --raw` | a running instance without `gpu_name` and `num_gpus` | synthetic |
 | `synthetic_error_404.json` | any call, unknown instance | the same, 404 | synthetic |
