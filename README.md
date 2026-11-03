@@ -41,7 +41,7 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 | Command | What it does |
 | --- | --- |
 | `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` and `rsync` exist; `gpu/vastai.toml` validates. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
-| `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, location. |
+| `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, VM (vms_enabled), location. |
 | `up --stage S --offer ID --max-dph X [--max-hours H] --yes` | Rents one instance. Details below. |
 | `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar.gz HEAD`, `vastai copy local:<tmp> C.<id>:/workspace/<file>`, unpack into its `remote_dir` over ssh. Records the SHAs in the state file. |
 | `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
@@ -105,6 +105,7 @@ results = ["results", "profiles"]               # paths under remote_dir that pu
 max_hours = 3.0                                 # default watchdog / --max-hours ceiling
 extra_query = ["reliability>0.98", "verified=true", "rentable=true"]   # optional
 env = { K4_EXAMPLE = "1" }                      # optional, exported for setup and run
+vm = false                                      # optional: true rents a KVM virtual machine
 
 [[extra_repo]]                                  # optional, any number
 path = "../02-one-kernel-four-ways"             # local git repo, relative to the project dir
@@ -135,6 +136,28 @@ Validation:
 The search query for a stage is
 `num_gpus=<n> gpu_name=<name> gpu_ram>=<GB> disk_space>=<GB> cuda_vers>=<v> <extra_query...>`,
 run as `vastai search offers '<query>' -o dph --limit N --storage <disk_gb> --raw`.
+
+### VM stages (`vm = true`)
+
+For workloads that need Docker, systemd or the like inside the instance (for example
+Terminal-Bench through Harbor). A normal instance is itself a Docker container and cannot run
+Docker; a VM can ("Init manager support (e.g., `systemd`), required for running Docker",
+docs.vast.ai virtual-machines page, read 2026-11-03).
+
+- The image must be a `docker.io/vastai/kvm:<tag>` image (for example
+  `docker.io/vastai/kvm:ubuntu_terminal`): "All VM templates must use one of these images". A
+  kvm image on a stage without `vm = true` is an error too.
+- The search adds `vms_enabled=true` (a query field in `api/query.py:163`; `cli/commands/offers.py:123`
+  describes it as "is the machine a VM instance"), `extra_query` may not set it, and `offers`
+  shows a VM column. `up` refuses an offer whose `vms_enabled` is not true.
+- `up` waits `VASTGPU_VM_BOOT_TIMEOUT_S` (2400 s) for running and `VASTGPU_VM_ARM_TIMEOUT_S`
+  (1200 s) for the watchdog, twice the container defaults: VMs have "Slower creation and boot
+  times" (no figures given).
+- A VM is SSH-only ("Currently only SSH is supported"), and `vastai copy` refuses paths of a VM
+  ("copy between VM instances does not currently support subpaths", `cli/commands/storage.py:123-126`).
+  So `push` and `pull` use `scp -r` over the instance's own ssh host and port, with the same
+  per-instance known_hosts file and batch options as `ssh`.
+- The state file and the ledger's `up` record carry `vm: true`.
 
 ## Environment on the instance (`run`)
 
@@ -219,6 +242,12 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
   instance. Its apt-get/pip install time counts against `VASTGPU_ARM_TIMEOUT_S`.
 - Whether a destroyed instance shows as `{"instances": null}`, a 404, or `cur_state: "unloaded"`:
   all three are treated as gone; which one vast.ai returns has not been observed.
+- **VMs.** Whether the onstart script runs in a VM, and whether `CONTAINER_ID` and
+  `CONTAINER_API_KEY` are set there, is not stated (the VM page says only that environment
+  variables are written to `/etc/environment`). If the watchdog cannot arm, `up` destroys the VM
+  after `VASTGPU_VM_ARM_TIMEOUT_S`. Nor is it stated that `vastai ssh-url` works for VMs, or that
+  creating from a kvm image with the CLI (which has no VM flag; the API has a `vm` field) makes a
+  VM. The first real VM rental is the test of all of this.
 - No command has been run against real vast.ai.
 
 ## Tests
@@ -232,8 +261,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   the same and can run the remote command locally. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 69 unit,
-  49 integration, 3 e2e, 3 live, 17 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 71 unit,
+  53 integration, 3 e2e, 3 live, 18 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

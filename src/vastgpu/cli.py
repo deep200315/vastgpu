@@ -147,14 +147,19 @@ def offers(
     if not found:
         typer.echo("no offers match this stage right now")
         return
-    typer.echo(f"{'id':>10}  {'gpu':<16} {'n':>2}  {'$/h':>8}  {'rel':>6}  {'CUDA':>5}  location")
+    header = f"{'id':>10}  {'gpu':<16} {'n':>2}  {'$/h':>8}  {'rel':>6}  {'CUDA':>5}  {'VM':>3}"
+    typer.echo(f"{header}  location")
     for o in found:
         rel = f"{o.reliability:.4f}" if o.reliability is not None else "?"
+        vm = {True: "yes", False: "no", None: "?"}[o.vms_enabled]
         typer.echo(
             f"{o.id:>10}  {o.gpu_name:<16} {o.num_gpus:>2}  {o.dph:>8.4f}  {rel:>6}  "
-            f"{o.cuda:>5g}  {o.geolocation or '?'}"
+            f"{o.cuda:>5g}  {vm:>3}  {o.geolocation or '?'}"
         )
-    typer.echo(f"($/h is dph_total priced with the stage's {c.stage(stage).disk_gb} GB disk)")
+    chosen = c.stage(stage)
+    typer.echo(f"($/h is dph_total priced with the stage's {chosen.disk_gb} GB disk)")
+    if chosen.vm:
+        typer.echo("(vm stage: only machines with vms_enabled=true; VMs boot more slowly)")
 
 
 @app.command()

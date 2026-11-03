@@ -27,7 +27,11 @@ RESERVED_QUERY_FIELDS = {
     "disk_space",
     "cuda_vers",
     "cuda_max_good",
+    "vms_enabled",
 }
+# "All VM templates must use one of these images": docker.io/vastai/kvm:<tag>
+# (docs.vast.ai/documentation/instances/virtual-machines, read 2026-11-03).
+KVM_IMAGE = re.compile(r"^(docker\.io/)?vastai/kvm:")
 # Placeholders `run` fills in stage env values.
 ENV_PLACEHOLDERS = frozenset(
     {"dph", "instance_id", "offer_id", "label", "git_commit", "date", "image", "gpu_name"}
@@ -91,6 +95,10 @@ class Stage(BaseModel):
     max_hours: PositiveFloat
     extra_query: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
+    # A KVM virtual machine instead of a Docker container: for workloads that need Docker,
+    # systemd or similar inside the instance. Searches add vms_enabled=true; SSH is the only
+    # way in, and files move with scp because `vastai copy` cannot copy paths of a VM.
+    vm: bool = False
 
     @field_validator("name")
     @classmethod
@@ -137,6 +145,18 @@ class Stage(BaseModel):
             if field in RESERVED_QUERY_FIELDS:
                 raise ValueError(f"extra_query must not set {field!r}; it comes from the stage")
         return v
+
+    @model_validator(mode="after")
+    def _vm_image(self) -> "Stage":
+        kvm = bool(KVM_IMAGE.match(self.image))
+        if self.vm and not kvm:
+            raise ValueError(
+                f"stage {self.name}: a vm stage needs a docker.io/vastai/kvm:<tag> image "
+                f"(vast.ai VMs boot only from those), not {self.image!r}"
+            )
+        if kvm and not self.vm:
+            raise ValueError(f"stage {self.name}: {self.image!r} is a VM image; set vm = true")
+        return self
 
     @field_validator("env")
     @classmethod

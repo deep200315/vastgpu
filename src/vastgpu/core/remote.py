@@ -7,20 +7,39 @@ from pathlib import Path
 from vastgpu.core.vastai import VastgpuError
 
 
-def ssh_argv(host: str, port: int, known_hosts: Path, command: str) -> list[str]:
+def _ssh_options(known_hosts: Path) -> list[str]:
     # vast.ai reuses host:port pairs across instances, so each instance gets its own
     # known_hosts file; accept-new then trusts the first key and rejects a changed one.
     return [
-        "ssh",
-        "-p", str(port),
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", f"UserKnownHostsFile={known_hosts}",
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=20",
         "-o", "ServerAliveInterval=30",
-        f"root@{host}",
-        command,
     ]  # fmt: skip
+
+
+def ssh_argv(host: str, port: int, known_hosts: Path, command: str) -> list[str]:
+    return ["ssh", "-p", str(port), *_ssh_options(known_hosts), f"root@{host}", command]
+
+
+def scp_argv(port: int, known_hosts: Path, source: str, dest: str) -> list[str]:
+    """scp with the same host-key and batch options as ssh; -r copies directories."""
+    return ["scp", "-r", "-P", str(port), *_ssh_options(known_hosts), source, dest]
+
+
+def scp(argv: list[str], timeout: float = 3600) -> tuple[int, str]:
+    """Run scp; return its exit code and stderr."""
+    try:
+        proc = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, check=False,
+            start_new_session=True,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return 255, f"scp timed out after {timeout:.0f}s"
+    except FileNotFoundError:
+        raise VastgpuError("scp is not on PATH") from None
+    return proc.returncode, proc.stderr
 
 
 def ssh_quiet(argv: list[str], timeout: float = 120) -> int:

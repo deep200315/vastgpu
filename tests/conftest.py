@@ -144,6 +144,7 @@ class Fake:
     state: Path
     vastai_log: Path
     ssh_log: Path
+    scp_log: Path
     scenario_path: Path
     clock: FakeClock
     env: dict[str, str] = field(default_factory=dict)
@@ -166,6 +167,11 @@ class Fake:
         if not self.ssh_log.exists():
             return []
         return [json.loads(line) for line in self.ssh_log.read_text().splitlines()]
+
+    def scp_calls(self) -> list[list[str]]:
+        if not self.scp_log.exists():
+            return []
+        return [json.loads(line) for line in self.scp_log.read_text().splitlines()]
 
     def calls_named(self, verb: str, obj: str | None = None) -> list[list[str]]:
         return [c for c in self.vastai_calls() if c[:1] == [verb] and (obj is None or c[1] == obj)]
@@ -192,6 +198,7 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         state=tmp_path / "fake-state",
         vastai_log=tmp_path / "vastai-argv.jsonl",
         ssh_log=tmp_path / "ssh-argv.jsonl",
+        scp_log=tmp_path / "scp-argv.jsonl",
         scenario_path=tmp_path / "scenario.json",
         clock=clock,
     )
@@ -216,11 +223,14 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         "VASTGPU_BOOT_TIMEOUT_S": "60",
         "VASTGPU_ARM_TIMEOUT_S": "30",
         "VASTGPU_DESTROY_TIMEOUT_S": "60",
+        "VASTGPU_VM_BOOT_TIMEOUT_S": "120",
+        "VASTGPU_VM_ARM_TIMEOUT_S": "90",
         "FAKE_VASTAI_LOG": str(f.vastai_log),
         "FAKE_VASTAI_STATE": str(f.state),
         "FAKE_VASTAI_FIXTURES": str(FIXTURES),
         "FAKE_VASTAI_SCENARIO": str(f.scenario_path),
         "FAKE_SSH_LOG": str(f.ssh_log),
+        "FAKE_SCP_LOG": str(f.scp_log),
     }
     for name in ("VAST_API_KEY", "XDG_CONFIG_HOME", "FAKE_SSH_EXIT", "FAKE_SSH_ARMED"):
         monkeypatch.delenv(name, raising=False)

@@ -16,6 +16,7 @@ and change its provenance to `recorded <date>`.
 | Fixture | vastai call | Shape source | Provenance |
 | --- | --- | --- | --- |
 | `synthetic_offers_dph_total.json` | `search offers --raw` | `cli/display.py:58-84`; API search-offers example (`dph_total`, `cuda_max_good`) | synthetic |
+| `synthetic_offers_vm.json` | `search offers --raw` with `vms_enabled=true` | `vms_enabled` in `cli/commands/offers.py:123` ("is the machine a VM instance"); one offer true, one false | synthetic |
 | `synthetic_offers_dph.json` | `search offers --raw` | CLI search-offers field table (`dph`, `cuda_vers`) | synthetic |
 | `synthetic_offers_empty.json` | `search offers --raw`, no match | an empty JSON list | synthetic |
 | `synthetic_offers_wrapped.json` | `search offers --raw` | an `{"offers": [...]}` object, refused | synthetic |

@@ -54,6 +54,7 @@ def stage_query(stage: Stage, gpu_name: str | None) -> str:
         f"gpu_ram>={_num(stage.min_gpu_ram_gb)}",
         f"disk_space>={stage.disk_gb}",
         f"cuda_vers>={_num(stage.min_cuda)}",
+        *(["vms_enabled=true"] if stage.vm else []),
         *stage.extra_query,
     ]
     return " ".join(terms)
@@ -74,6 +75,8 @@ def offer_problems(stage: Stage, offer: Offer, max_dph: float | None) -> list[st
         problems.append(f"CUDA {offer.cuda:g} < {stage.min_cuda:g}")
     if offer.disk_space < stage.disk_gb:
         problems.append(f"disk_space {offer.disk_space:g} GB < {stage.disk_gb} GB")
+    if stage.vm and offer.vms_enabled is not True:
+        problems.append("the machine does not run VMs (vms_enabled is not true)")
     if max_dph is not None and offer.dph > max_dph:
         problems.append(f"${offer.dph:.4f}/h is above --max-dph ${max_dph:.4f}/h")
     return problems

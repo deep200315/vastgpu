@@ -31,6 +31,8 @@ class Offer(BaseModel):
         default=None, validation_alias=AliasChoices("reliability", "reliability2")
     )
     geolocation: str | None = None
+    # "is the machine a VM instance" (offers.py:123): it can run a vastai/kvm image as a VM.
+    vms_enabled: bool | None = None
 
 
 class Instance(BaseModel):

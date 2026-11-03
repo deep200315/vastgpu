@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Fake `scp` for tests (VM stages). Appends argv to $FAKE_SCP_LOG; never touches the network.
+
+The last two arguments are source and destination; `root@host:/path` is the instance side.
+- to the instance (push): exits 0
+- from the instance (pull): if the path ends in one of the scenario's remote_files, creates
+  <destination>/<name>/pulled.txt and exits 0; otherwise prints scp's error and exits 1
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+with open(os.environ["FAKE_SCP_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\n")
+src, dst = argv[-2], argv[-1]
+if "@" in src and ":" in src:
+    remote_path = src.split(":", 1)[1]
+    scenario = json.loads(Path(os.environ["FAKE_VASTAI_SCENARIO"]).read_text())
+    if not any(remote_path.endswith("/" + p) for p in scenario.get("remote_files", [])):
+        sys.stderr.write(f"scp: {remote_path}: No such file or directory\n")
+        sys.exit(1)
+    target = Path(dst) / remote_path.rsplit("/", 1)[1]
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "pulled.txt").write_text("synthetic result\n")
+sys.exit(0)

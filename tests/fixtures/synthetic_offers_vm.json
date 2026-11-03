@@ -1,0 +1,10 @@
+[
+  {"_synthetic": "hand-written for tests from docs.vast.ai shapes; not real vast.ai data",
+   "id": 2001, "gpu_name": "RTX 6000Ada", "num_gpus": 1, "gpu_ram": 49140, "disk_space": 500.0,
+   "dph_total": 0.9, "cuda_max_good": 13.0, "reliability": 0.9931, "geolocation": "Norway, NO",
+   "vms_enabled": true},
+  {"_synthetic": "hand-written for tests from docs.vast.ai shapes; not real vast.ai data",
+   "id": 2002, "gpu_name": "RTX 6000Ada", "num_gpus": 1, "gpu_ram": 49140, "disk_space": 500.0,
+   "dph_total": 0.8, "cuda_max_good": 13.0, "reliability": 0.9912, "geolocation": "Spain, ES",
+   "vms_enabled": false}
+]

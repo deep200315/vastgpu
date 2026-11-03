@@ -14,3 +14,7 @@ class Settings(BaseSettings):
     boot_timeout_s: float = Field(default=1200.0, gt=0)
     arm_timeout_s: float = Field(default=600.0, gt=0)
     destroy_timeout_s: float = Field(default=180.0, gt=0)
+    # VMs boot more slowly than containers ("Slower creation and boot times", docs.vast.ai
+    # virtual-machines page, which gives no figures), so vm stages wait twice as long.
+    vm_boot_timeout_s: float = Field(default=2400.0, gt=0)
+    vm_arm_timeout_s: float = Field(default=1200.0, gt=0)

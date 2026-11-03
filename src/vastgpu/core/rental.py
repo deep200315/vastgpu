@@ -60,6 +60,15 @@ class Ctx:
         host, port = vastai.ssh_url(state.instance_id)
         return remote.ssh_argv(host, port, self.known_hosts(state.instance_id), command)
 
+    def scp(self, state: InstanceState, source: str, dest: str) -> list[str]:
+        """scp between this Mac and a VM; `:path` on either side means the instance."""
+        host, port = vastai.ssh_url(state.instance_id)
+
+        def side(p: str) -> str:
+            return f"root@{host}{p}" if p.startswith(":") else p
+
+        return remote.scp_argv(port, self.known_hosts(state.instance_id), side(source), side(dest))
+
     def require_state(self, label: str) -> InstanceState:
         state = self.store.read_state(label)
         if state is None:
@@ -162,6 +171,7 @@ def up(
         image=stage.image,
         gpu_name=offer.gpu_name,
         num_gpus=offer.num_gpus,
+        vm=stage.vm,
     )
     ctx.store.write_state(state)
     say(f"created instance {instance_id} ({label}); state: {ctx.store.state_path(label)}")
@@ -192,6 +202,7 @@ def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
             image=state.image,
             gpu_name=state.gpu_name,
             num_gpus=state.num_gpus,
+            vm=state.vm,
         )
     )
     return state
@@ -199,7 +210,12 @@ def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
 
 def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
     poll = ctx.settings.poll_seconds
-    deadline = ctx.clock.monotonic() + ctx.settings.boot_timeout_s
+    boot_timeout, arm_timeout = (
+        (ctx.settings.vm_boot_timeout_s, ctx.settings.vm_arm_timeout_s)
+        if state.vm
+        else (ctx.settings.boot_timeout_s, ctx.settings.arm_timeout_s)
+    )
+    deadline = ctx.clock.monotonic() + boot_timeout
     while True:
         inst = vastai.show_instance(state.instance_id)
         if inst is None:
@@ -216,13 +232,13 @@ def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
         if inst.status in DEAD_STATUSES:
             raise VastgpuError(f"instance status is {inst.status!r}; it will never reach running")
         if ctx.clock.monotonic() > deadline:
-            raise VastgpuError(f"not running after {ctx.settings.boot_timeout_s:.0f}s")
+            raise VastgpuError(f"not running after {boot_timeout:.0f}s")
         say(f"waiting: status {inst.status}")
         ctx.clock.sleep(poll)
 
     say("running; waiting for SSH and the watchdog's armed line")
     probe = watchdog.armed_probe(state.max_hours)
-    deadline = ctx.clock.monotonic() + ctx.settings.arm_timeout_s
+    deadline = ctx.clock.monotonic() + arm_timeout
     last = "no answer yet"
     while True:
         try:
@@ -232,9 +248,7 @@ def _bring_up(ctx: Ctx, state: InstanceState) -> InstanceState:
         except VastaiError as e:
             last = str(e)
         if ctx.clock.monotonic() > deadline:
-            raise VastgpuError(
-                f"watchdog not armed after {ctx.settings.arm_timeout_s:.0f}s ({last})"
-            )
+            raise VastgpuError(f"watchdog not armed after {arm_timeout:.0f}s ({last})")
         ctx.clock.sleep(poll)
     say(
         f"watchdog armed: instance {state.instance_id} destroys itself after "
@@ -309,8 +323,13 @@ def push(ctx: Ctx, stage_name: str) -> InstanceState:
             local = Path(tmp) / file
             remote.archive(path, local)
             say(f"pushing {path} @ {sha[:12]} -> {remote_dir}")
-            # Into /workspace, never / or /root (docs.vast.ai/cli/reference/copy).
-            vastai.copy(f"local:{local}", f"C.{state.instance_id}:/workspace/{file}")
+            if state.vm:  # `vastai copy` refuses paths of a VM (storage.py:123-126)
+                code, err = remote.scp(ctx.scp(state, str(local), f":/workspace/{file}"))
+                if code != 0:
+                    raise VastgpuError(f"scp of {file} to the VM failed ({code}): {err.strip()}")
+            else:
+                # Into /workspace, never / or /root (docs.vast.ai/cli/reference/copy).
+                vastai.copy(f"local:{local}", f"C.{state.instance_id}:/workspace/{file}")
             q_dir, q_file = shlex.quote(remote_dir), shlex.quote(f"/workspace/{file}")
             unpack = f"mkdir -p {q_dir} && tar -xzf {q_file} -C {q_dir} && rm -f {q_file}"
             if remote.ssh_quiet([*ssh_base[:-1], unpack], timeout=600) != 0:
@@ -396,10 +415,17 @@ def pull(ctx: Ctx, stage_name: str) -> list[str]:
         # (docs.vast.ai/guides/instances/storage/data-movement), so copy into the parent:
         # this lands at <project>/<path> for files and directories alike.
         local.parent.mkdir(parents=True, exist_ok=True)
-        out = vastai.copy(
-            f"C.{state.instance_id}:{ctx.config.remote_dir}/{path}", f"local:{local.parent}"
-        )
-        if not local.exists() or "rsync error" in out.stderr or "No such file" in out.stderr:
+        if state.vm:  # scp -r also lands a directory inside the destination
+            code, err = remote.scp(
+                ctx.scp(state, f":{ctx.config.remote_dir}/{path}", str(local.parent))
+            )
+            failed = code != 0
+        else:
+            out = vastai.copy(
+                f"C.{state.instance_id}:{ctx.config.remote_dir}/{path}", f"local:{local.parent}"
+            )
+            failed = "rsync error" in out.stderr or "No such file" in out.stderr
+        if not local.exists() or failed:
             warn(f"warning: results path {path!r} did not come back (missing on the instance?)")
             missing.append(path)
         else:

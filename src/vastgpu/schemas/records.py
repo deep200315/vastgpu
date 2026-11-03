@@ -24,6 +24,7 @@ class InstanceState(BaseModel):
     image: str | None = None  # the stage's image ref as passed to create (a digest ref pins it)
     gpu_name: str | None = None  # the offer's gpu_name, e.g. "H100 SXM"
     num_gpus: int | None = None
+    vm: bool = False  # a KVM virtual machine (stage vm = true), not a container
     dph: float | None = None  # real dph_total, once read back from the instance
     git_commit: str | None = None  # set by push
     extra_commits: dict[str, str] = Field(default_factory=dict)  # repo dir name -> sha
@@ -46,6 +47,7 @@ class UpRecord(BaseModel):
     image: str | None = None  # None only in ledger lines written before vastgpu kept them
     gpu_name: str | None = None
     num_gpus: int | None = None
+    vm: bool = False
 
 
 class DownRecord(BaseModel):
