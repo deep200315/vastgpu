@@ -9,11 +9,13 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.6.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.7.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
-`--cheapest`, 0.6.0 pushes and pulls by streaming tar over ssh instead of `vastai copy`).
+`--cheapest`, 0.6.0 pushes and pulls by streaming tar over ssh instead of `vastai copy`, 0.7.0
+arms the watchdog with curl instead of a pip-installed CLI, fails fast on NOT ARMED, and saves
+diagnostics before destroying an instance that did not arm).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -88,21 +90,34 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 6. Polls `show instance`. The first answer gives the **real** price (`dph_total`/`dph`): it is
    written to the ledger (`up` record) and, if above `--max-dph`, the instance is destroyed at once.
    `exited`, `unknown` or `offline` also destroy it (the docs say these never reach running).
-7. Waits for SSH and for the watchdog's armed line with the expected deadline. Not armed within
-   `VASTGPU_ARM_TIMEOUT_S` (default 600 s): destroy and fail.
+7. Waits for SSH and for the watchdog's armed line with the expected deadline. The probe answers
+   armed, waiting or not-armed; a watchdog that logged NOT ARMED fails `up` at once, and one not
+   armed within `VASTGPU_ARM_TIMEOUT_S` (default 900 s) fails it then. Either way, before
+   destroying, `up` copies the watchdog log, `df -h` and where `curl`, `wget`, `python3` and
+   `apt-get` are into `$VASTGPU_HOME/logs/<label>-<instance>-up-failed-<time>.log` and prints its
+   last 40 lines (ssh, 90 s at most).
 
 Any failure or Ctrl-C after create destroys the instance and closes its ledger entry.
 
 ### The watchdog (the onstart script)
 
-vast.ai has no auto-destroy flag. The onstart script starts a background watchdog that logs to
-`/var/log/vastgpu-watchdog.log`, refuses to arm unless `CONTAINER_ID` and `CONTAINER_API_KEY` are
-set, installs `vastai==1.10.0` into `/opt/vastgpu-cli` (apt-get `python3 python3-venv`, then pip
-in a venv; Ubuntu 24.04 blocks system pip), writes `armed instance=<id> deadline_utc=<time>
-sleep_seconds=<N>`, sleeps `max_hours`, then runs
-`VAST_API_KEY="$CONTAINER_API_KEY" vastai destroy instance "$CONTAINER_ID" -y --raw`, retrying
-every 5 minutes until the destroy ends the container. It never prints the key. It needs an image
-with `apt-get` (Debian/Ubuntu); on any other image it does not arm and `up` destroys the instance.
+vast.ai has no auto-destroy flag. The onstart script starts a background watchdog that logs each
+step with a timestamp to `/var/log/vastgpu-watchdog.log`. It:
+
+1. refuses to arm unless `CONTAINER_ID` and `CONTAINER_API_KEY` are set;
+2. uses `curl`, installing only `curl ca-certificates` with apt-get when the image lacks it;
+3. checks that curl reaches vast.ai's API with the key (any HTTP answer: network and TLS work);
+4. writes `armed instance=<id> deadline_utc=<time> sleep_seconds=<N>` and sleeps `max_hours`;
+5. sends the request `vastai destroy instance` sends (`api/instances.py:309-317`,
+   `api/client.py:19,165`): `DELETE https://console.vast.ai/api/v0/instances/<id>/` with
+   `Authorization: Bearer $CONTAINER_API_KEY` and body `{}`, every 5 minutes until the destroy
+   ends the container.
+
+It never prints the key, and logs `NOT ARMED: <why>` when it cannot arm. Until 0.7.0 it installed
+python3, a venv and `pip install vastai` before arming; on a slow host (2026-11-03, an RTX 4090
+in Türkiye, $0.09) that did not finish in 600 s. curl alone needs one small apt-get at most, and
+none on an image that ships it. On an image without apt-get or curl it does not arm, and `up`
+destroys the instance.
 
 ## `gpu/vastai.toml`
 
@@ -173,7 +188,7 @@ docs.vast.ai virtual-machines page, read 2026-11-03).
   describes it as "is the machine a VM instance"), `extra_query` may not set it, and `offers`
   shows a VM column. `up` refuses an offer whose `vms_enabled` is not true.
 - `up` waits `VASTGPU_VM_BOOT_TIMEOUT_S` (2400 s) for running and `VASTGPU_VM_ARM_TIMEOUT_S`
-  (1200 s) for the watchdog, twice the container defaults: VMs have "Slower creation and boot
+  (1800 s) for the watchdog, twice the container defaults: VMs have "Slower creation and boot
   times" (no figures given).
 - A VM is SSH-only ("Currently only SSH is supported"); `push` and `pull` stream tar over ssh
   there as everywhere (`vastai copy` would refuse paths of a VM anyway: "copy between VM
@@ -283,7 +298,7 @@ The stage `env` (templates filled) plus, with these exact names:
 - `known_hosts/<instance>`: one ssh known_hosts file per instance (vast.ai reuses host:port pairs).
 
 Other settings (`.env.example`): `VASTGPU_POLL_SECONDS` (10), `VASTGPU_BOOT_TIMEOUT_S` (1200),
-`VASTGPU_ARM_TIMEOUT_S` (600), `VASTGPU_DESTROY_TIMEOUT_S` (180).
+`VASTGPU_ARM_TIMEOUT_S` (900), `VASTGPU_DESTROY_TIMEOUT_S` (180).
 
 ## vast.ai facts this relies on
 
@@ -329,8 +344,10 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
   format `repository/image_name:tag`" (`guides/templates/template-settings`). Whether vast.ai's
   servers accept `repo@sha256:...` is unconfirmed. vastgpu still accepts digest refs as pinned;
   if one is rejected, use a version tag.
-- The watchdog has only run locally with a fake CLI (`tests/test_up.py`), never on a real
-  instance. Its apt-get/pip install time counts against `VASTGPU_ARM_TIMEOUT_S`.
+- The curl watchdog has run only locally with fake curl and apt-get (`tests/test_watchdog.py`),
+  not yet on a real instance. That the per-instance `CONTAINER_API_KEY` works with the REST
+  endpoint (not just the CLI) follows from the CLI sending exactly that request, but is
+  untested. Its apt-get time counts against `VASTGPU_ARM_TIMEOUT_S`.
 - Whether a destroyed instance shows as `{"instances": null}`, a 404, or `cur_state: "unloaded"`:
   all three are treated as gone; which one vast.ai returns has not been observed.
 - **VMs.** Whether the onstart script runs in a VM, and whether `CONTAINER_ID` and
@@ -356,8 +373,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 82 unit,
-  78 integration, 4 e2e, 3 live, 27 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 83 unit,
+  82 integration, 4 e2e, 3 live, 27 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
@@ -365,7 +382,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   The e2e tests run the installed `vastgpu` command in a fresh process and process group; they
   wait on its output, never with a sleep, and however a test ends its process is stopped
   (SIGTERM, then SIGKILL) and reaped, and a process that outlives it, the fake ssh included,
-  fails the test. The watchdog script runs with a fake `sleep` that records 5400 s.
+  fails the test. The watchdog script runs on a closed PATH of fakes (`curl`, `apt-get`, `sleep`, and
+  `date`), so it never reaches vast.ai.
 - **Contract tests** parse every vast.ai answer shape vastgpu relies on, including both
   field-name variants and the shapes it must refuse. No real vast.ai call has been recorded, so
   every fixture is synthetic; `tests/fixtures/README.md` lists each with its source, and a test

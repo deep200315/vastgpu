@@ -86,17 +86,18 @@ def ssh_pull(
     return None
 
 
-def ssh_quiet(argv: list[str], timeout: float = 120) -> int:
-    """Run ssh and return its exit code; output is captured and dropped."""
+def ssh_capture(argv: list[str], timeout: float = 120) -> tuple[int, str, str]:
+    """Run ssh; return its exit code, stdout and stderr (255 and a note on a timeout)."""
     try:
         proc = subprocess.run(
-            argv, capture_output=True, timeout=timeout, check=False, start_new_session=True
-        )
-        return proc.returncode
+            argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+            check=False, start_new_session=True,
+        )  # fmt: skip
     except subprocess.TimeoutExpired:
-        return 255
+        return 255, "", f"ssh timed out after {timeout:.0f}s"
     except FileNotFoundError:
         raise VastgpuError("ssh is not on PATH") from None
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def ssh_stream(argv: list[str], log_path: Path) -> int:

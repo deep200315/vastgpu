@@ -12,12 +12,12 @@ class Settings(BaseSettings):
     home: Path = Field(default_factory=lambda: Path.home() / ".vastgpu")
     poll_seconds: float = Field(default=10.0, ge=0)
     boot_timeout_s: float = Field(default=1200.0, gt=0)
-    arm_timeout_s: float = Field(default=600.0, gt=0)
+    arm_timeout_s: float = Field(default=900.0, gt=0)
     destroy_timeout_s: float = Field(default=180.0, gt=0)
     # VMs boot more slowly than containers ("Slower creation and boot times", docs.vast.ai
     # virtual-machines page, which gives no figures), so vm stages wait twice as long.
     vm_boot_timeout_s: float = Field(default=2400.0, gt=0)
-    vm_arm_timeout_s: float = Field(default=1200.0, gt=0)
+    vm_arm_timeout_s: float = Field(default=1800.0, gt=0)
     # Kaggle stages. The owner's Kaggle username names the private dataset and kernel; it is
     # not a secret, and vastgpu never reads ~/.kaggle for it.
     kaggle_user: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")

@@ -87,7 +87,7 @@ def test_up_on_a_vm_records_it_and_waits_the_vm_timeouts(
     assert result.exit_code == 1
     # Fake clock: running at 10 s, then probes until past 10 + VASTGPU_VM_ARM_TIMEOUT_S (90).
     assert "watchdog not armed after 90s" in result.output
-    assert len(vm.ssh_calls()) == 11
+    assert len([c for c in vm.ssh_calls() if "vastgpu-watchdog armed" in c[-1]]) == 11
     up, down = vm.ledger_lines()
     assert (up["vm"], up["image"], up["gpu_name"]) == (True, KVM, "RTX 6000Ada")
     assert down["kind"] == "down"

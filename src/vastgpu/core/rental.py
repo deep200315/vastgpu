@@ -39,6 +39,10 @@ def warn(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+class ArmError(VastgpuError):
+    """The instance runs but its watchdog did not arm: worth a look inside before destroying."""
+
+
 class Interrupted(BaseException):
     """SIGINT/SIGTERM during run-all, turned into an exception so `finally` runs."""
 
@@ -245,10 +249,31 @@ def up(
     try:
         return _bring_up(ctx, state, verify_gpu=offer is None)
     except BaseException as e:
+        if isinstance(e, ArmError):
+            _save_diagnostics(ctx, ctx.store.read_state(label) or state, str(e))
         warn(f"up failed: {e or type(e).__name__}; destroying instance {instance_id}")
         latest = ctx.store.read_state(label) or state
         _destroy_and_close(ctx, latest, f"up failed: {e or type(e).__name__}")
         raise
+
+
+def _save_diagnostics(ctx: Ctx, state: InstanceState, reason: str) -> None:
+    """Before destroying an instance whose watchdog did not arm: its watchdog log, disk and
+    tools, into logs/ and the console. Bounded, and never in the way of the destroy."""
+    stamp = f"{ctx.clock.now():%Y%m%dT%H%M%SZ}"
+    path = ctx.store.logs_dir / f"{state.label}-{state.instance_id}-up-failed-{stamp}.log"
+    try:
+        code, out, err = remote.ssh_capture(
+            ctx.ssh(state, watchdog.diagnostics_command()), timeout=90
+        )
+        text = out + (f"\n== ssh exit {code}\n{err}" if code or err.strip() else "")
+    except VastgpuError as e:  # ssh missing or ssh-url failed
+        text = f"could not collect diagnostics: {e}"
+    ctx.store.ensure()
+    path.write_text(f"instance {state.instance_id} ({state.label}): {reason}\n\n{text}")
+    warn(f"diagnostics from instance {state.instance_id}: {path}")
+    for line in text.strip().splitlines()[-40:]:
+        warn(f"  | {line}")
 
 
 def _check_gpu(ctx: Ctx, state: InstanceState, inst: Instance) -> InstanceState:
@@ -328,13 +353,21 @@ def _bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Insta
     last = "no answer yet"
     while True:
         try:
-            if remote.ssh_quiet(ctx.ssh(state, probe), timeout=60) == 0:
+            code, out, err = remote.ssh_capture(ctx.ssh(state, probe), timeout=60)
+            answer = out.strip()
+            if code == 0 and answer == watchdog.ARMED:
                 break
-            last = "ssh ran but the armed line is not in the log yet"
+            if code == 0 and answer == watchdog.NOT_ARMED:
+                raise ArmError("the watchdog gave up and logged NOT ARMED")
+            last = (
+                "ssh ran; the watchdog has not armed yet"
+                if code == 0
+                else f"ssh exited {code}: {err.strip()[-200:] or 'no message'}"
+            )
         except VastaiError as e:
             last = str(e)
         if ctx.clock.monotonic() > deadline:
-            raise VastgpuError(f"watchdog not armed after {arm_timeout:.0f}s ({last})")
+            raise ArmError(f"watchdog not armed after {arm_timeout:.0f}s ({last})")
         ctx.clock.sleep(poll)
     say(
         f"watchdog armed: instance {state.instance_id} destroys itself after "

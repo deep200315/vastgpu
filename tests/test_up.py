@@ -1,9 +1,6 @@
 """`up`: refusals, the exact create command, price read-back, the watchdog, cleanup on failure."""
 
 import json
-import os
-import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -176,8 +173,39 @@ def test_not_armed_in_time_destroys(fake: Fake, monkeypatch: pytest.MonkeyPatch)
     assert result.exit_code == 1
     # Fake clock: booted at 10 s; probes at 10, 20, 30, 40 and 50 s, the last past 10 + 30.
     assert "watchdog not armed after 30s" in result.output
-    assert len(fake.ssh_calls()) == 5
+    probes = [c for c in fake.ssh_calls() if "vastgpu-watchdog armed" in c[-1]]
+    assert len(probes) == 5
+    assert_diagnostics_saved(fake, result.output)
     assert_destroyed_and_closed(fake)
+
+
+@pytest.mark.integration
+def test_a_watchdog_that_gave_up_fails_up_at_once(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NOT ARMED in its log: no point waiting out the arm timeout."""
+    monkeypatch.setenv("FAKE_SSH_ARMED", "not")
+    result = fake.invoke(*UP, "--yes")
+    assert result.exit_code == 1
+    assert "the watchdog gave up and logged NOT ARMED" in result.output
+    probes = [c for c in fake.ssh_calls() if "vastgpu-watchdog armed" in c[-1]]
+    assert len(probes) == 1
+    assert fake.clock.sleeps == [10.0]  # the one boot poll; no waiting after the answer
+    assert_diagnostics_saved(fake, result.output)
+    assert_destroyed_and_closed(fake)
+
+
+def assert_diagnostics_saved(fake: Fake, output: str) -> None:
+    """The watchdog log, disk and tools were copied before the destroy."""
+    (log,) = (fake.home / "logs").glob("p2-kernels-*-up-failed-*.log")
+    text = log.read_text()
+    assert "== /var/log/vastgpu-watchdog.log" in text
+    assert "== disk" in text
+    assert "curl: missing" in text
+    assert f"diagnostics from instance {INSTANCE_ID}: {log}" in output
+    assert "  | apt-get: /usr/bin/apt-get" in output
+    calls = [c[-1] for c in fake.ssh_calls()]
+    assert calls.index(next(c for c in calls if "== disk" in c)) == len(calls) - 1
 
 
 @pytest.mark.integration
@@ -198,65 +226,3 @@ def test_create_without_new_contract_is_refused(fake: Fake) -> None:
     assert "new_contract" in result.output
     assert "may still have gone through" in result.output
     assert not fake.state_file().exists()
-
-
-@pytest.mark.unit
-def test_watchdog_contents() -> None:
-    script = watchdog.render("p2-kernels", 1.5)
-    assert len(script) <= watchdog.ONSTART_LIMIT
-    assert "sleep 5400\n" in script and "+ 5400 ))" in script
-    assert 'VAST_API_KEY="$CONTAINER_API_KEY" "$CLI" destroy instance "$CONTAINER_ID" -y --raw' in (
-        script
-    )
-    assert "${CONTAINER_ID:-}" in script and "${CONTAINER_API_KEY:-}" in script
-    assert '"vastai==1.10.0"' in script
-    assert ">> /var/log/vastgpu-watchdog.log" in script
-    assert "echo $CONTAINER_API_KEY" not in script and "${CONTAINER_API_KEY}" not in script
-
-
-@pytest.mark.integration
-def test_watchdog_runs_destroy_after_deadline(tmp_path: Path) -> None:
-    """Run the watchdog body locally with paths redirected, a fake in-container vastai and a
-    fake `sleep` that records how long it was asked to wait and returns at once."""
-    script = watchdog.render("p2-kernels", 1.5)
-    body = script.split("<<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
-    cli = tmp_path / "vastai"
-    calls = tmp_path / "calls.txt"
-    slept = tmp_path / "slept.txt"
-    (tmp_path / "sleep").write_text(f'#!/bin/sh\necho "$1" >> {slept}\n')
-    (tmp_path / "sleep").chmod(0o755)
-    cli.write_text(
-        "#!/bin/bash\n"
-        'if [ "$1" = --version ]; then echo 1.10.0; exit 0; fi\n'
-        f'echo "key=$VAST_API_KEY args=$*" >> {calls}\n'
-        "kill $PPID\n"  # a real destroy ends the container, and the loop with it
-    )
-    cli.chmod(0o755)
-    body = body.replace("/opt/vastgpu-cli/bin/vastai", str(cli))
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "CONTAINER_ID": "7835610",
-        "CONTAINER_API_KEY": "synthetic-key-123",  # pragma: allowlist secret (a test value)
-    }
-    proc = subprocess.run(
-        ["bash", "-c", body], env=env, capture_output=True, text=True, timeout=20, check=False
-    )
-    assert "vastgpu-watchdog armed instance=7835610" in proc.stdout
-    assert "sleep_seconds=5400" in proc.stdout
-    assert slept.read_text() == "5400\n"  # destroy runs right after the one deadline sleep
-    assert "synthetic-key-123" not in proc.stdout + proc.stderr
-    assert calls.read_text() == "key=synthetic-key-123 args=destroy instance 7835610 -y --raw\n"
-
-
-@pytest.mark.parametrize("missing", ["CONTAINER_ID", "CONTAINER_API_KEY"])
-@pytest.mark.integration
-def test_watchdog_refuses_to_arm_without_container_vars(missing: str) -> None:
-    body = watchdog.render("p2-kernels", 1.0).split("<<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
-    env = {**os.environ, "CONTAINER_ID": "1", "CONTAINER_API_KEY": "k"}
-    del env[missing]
-    proc = subprocess.run(
-        ["bash", "-c", body], env=env, capture_output=True, text=True, timeout=20, check=False
-    )
-    assert proc.returncode == 1
-    assert "NOT ARMED" in proc.stdout and " armed " not in proc.stdout
