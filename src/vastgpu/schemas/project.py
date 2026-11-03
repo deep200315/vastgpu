@@ -29,7 +29,9 @@ RESERVED_QUERY_FIELDS = {
     "cuda_max_good",
 }
 # Placeholders `run` fills in stage env values.
-ENV_PLACEHOLDERS = frozenset({"dph", "instance_id", "offer_id", "label", "git_commit", "date"})
+ENV_PLACEHOLDERS = frozenset(
+    {"dph", "instance_id", "offer_id", "label", "git_commit", "date", "image", "gpu_name"}
+)
 
 PositiveFloat = Annotated[float, Field(gt=0)]
 PositiveInt = Annotated[int, Field(gt=0)]

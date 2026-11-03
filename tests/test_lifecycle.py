@@ -120,7 +120,7 @@ def test_run_exports_env_and_returns_remote_exit_code(
             'env = { K4_EXAMPLE = "1" }',
             'env = { K4_EXAMPLE = "1", COST = "{dph}", '
             'SOURCE = "vast.ai instance {instance_id} offer {offer_id} {label} {git_commit} '
-            "{date} it's $HOME\" }",
+            '{date} it\'s $HOME", RAN = "{image} on {gpu_name}" }',
         )
     )
     fake.write_toml(
@@ -145,6 +145,9 @@ def test_run_exports_env_and_returns_remote_exit_code(
     assert env["VASTGPU_DPH"] == "2.1"
     assert env["VASTGPU_GIT_COMMIT"] == sha
     assert env["VASTGPU_EXTRA_COMMITS"] == f"02-one-kernel-four-ways={head(extra)}"
+    assert env["VASTGPU_IMAGE"] == "nvidia/cuda:13.2.1-devel-ubuntu24.04"
+    assert (env["VASTGPU_GPU_NAME"], env["VASTGPU_NUM_GPUS"]) == ("H100 SXM", "1")
+    assert env["RAN"] == "nvidia/cuda:13.2.1-devel-ubuntu24.04 on H100 SXM"
     assert env["K4_EXAMPLE"] == "1"
     assert env["COST"] == "2.1"
     assert re.fullmatch(

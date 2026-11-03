@@ -124,7 +124,8 @@ Validation:
   `id`, `num_gpus`, `gpu_name`, `gpu_ram`, `disk_space`, `cuda_vers` or `cuda_max_good`.
 - `env`: names are shell identifiers and may not start with `VASTGPU_`. Values may use these
   placeholders, filled by `run` from the real read-back values: `{dph}`, `{instance_id}`,
-  `{offer_id}`, `{label}`, `{git_commit}` and `{date}` (UTC `YYYY-MM-DD` at run time). Any other
+  `{offer_id}`, `{label}`, `{git_commit}`, `{date}` (UTC `YYYY-MM-DD` at run time), `{image}` and
+  `{gpu_name}` (the stage image and the rented offer's GPU, as in the table below). Any other
   `{name}`, `{}` or a format spec like `{dph:.2f}` is a validation error. Write `{{` / `}}` for
   literal braces. Example from P1:
   `env = { TTC_GPU_COST_PER_HOUR = "{dph}", TTC_GPU_COST_SOURCE = "vast.ai instance {instance_id} dph_total via vastgpu, {date}" }`
@@ -148,12 +149,18 @@ The stage `env` (templates filled) plus, with these exact names:
 | `VASTGPU_DPH` | the real `dph_total` read back from the instance |
 | `VASTGPU_GIT_COMMIT` | the project SHA pushed |
 | `VASTGPU_EXTRA_COMMITS` | `<repo dir name>=<sha>,...` for the extra repos, in config order (empty if none) |
+| `VASTGPU_IMAGE` | the stage `image` exactly as passed to `create instance` (a digest ref pins what ran) |
+| `VASTGPU_GPU_NAME` | the rented offer's `gpu_name`, e.g. `H100 SXM` |
+| `VASTGPU_NUM_GPUS` | the rented offer's `num_gpus` |
 
 ## Files
 
 `VASTGPU_HOME` (default `~/.vastgpu`):
 
-- `ledger.jsonl`: append-only `up` and `down` records (Pydantic, never rewritten).
+- `ledger.jsonl`: append-only `up` and `down` records (Pydantic, never rewritten). An `up`
+  record holds the project, stage, instance and offer ids, the real $/h, the image, the GPU name
+  and count, the start time and the limits; its `down` holds the end time, hours, cost and why.
+  `vastgpu ledger --json` prints them validated; this is the rental provenance a GPU run cites.
 - `instances/<label>.json`: the current instance for a project+stage.
 - `logs/<label>-<instance>-<time>.log`: `run` output.
 - `known_hosts/<instance>`: one ssh known_hosts file per instance (vast.ai reuses host:port pairs).

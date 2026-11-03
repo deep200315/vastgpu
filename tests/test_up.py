@@ -83,6 +83,9 @@ def test_up_happy_path(fake: Fake) -> None:
     assert state["max_hours"] == 1.5
     (up,) = fake.ledger_lines()
     assert (up["kind"], up["dph"], up["instance_id"]) == ("up", 2.1, INSTANCE_ID)
+    rented = ("nvidia/cuda:13.2.1-devel-ubuntu24.04", "H100 SXM", 1)
+    assert (up["image"], up["gpu_name"], up["num_gpus"]) == rented
+    assert (state["image"], state["gpu_name"], state["num_gpus"]) == rented
     assert fake.calls_named("destroy") == []
 
     (probe,) = fake.ssh_calls()

@@ -162,6 +162,9 @@ def up(
         started_at=now(),
         max_dph=max_dph,
         max_hours=hours,
+        image=stage.image,
+        gpu_name=offer.gpu_name,
+        num_gpus=offer.num_gpus,
     )
     ctx.store.write_state(state)
     say(f"created instance {instance_id} ({label}); state: {ctx.store.state_path(label)}")
@@ -189,6 +192,9 @@ def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
             started_at=state.started_at,
             max_hours=state.max_hours,
             max_dph=state.max_dph,
+            image=state.image,
+            gpu_name=state.gpu_name,
+            num_gpus=state.num_gpus,
         )
     )
     return state
@@ -339,6 +345,9 @@ def run_env(ctx: Ctx, stage: Stage, state: InstanceState, git_commit: str) -> di
         "VASTGPU_EXTRA_COMMITS": ",".join(
             f"{r.name}={state.extra_commits[r.name]}" for r in ctx.config.extra_repos
         ),
+        "VASTGPU_IMAGE": state.image or stage.image,
+        "VASTGPU_GPU_NAME": state.gpu_name or "",
+        "VASTGPU_NUM_GPUS": "" if state.num_gpus is None else str(state.num_gpus),
     }
     values = {
         "dph": env["VASTGPU_DPH"],
@@ -347,6 +356,8 @@ def run_env(ctx: Ctx, stage: Stage, state: InstanceState, git_commit: str) -> di
         "label": state.label,
         "git_commit": git_commit,
         "date": now().strftime("%Y-%m-%d"),
+        "image": env["VASTGPU_IMAGE"],
+        "gpu_name": env["VASTGPU_GPU_NAME"],
     }
     return env | fill_env(stage, values)
 
