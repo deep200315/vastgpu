@@ -1,0 +1,254 @@
+"""`vastgpu --project <dir> <command>`: thin Typer layer over vastgpu.core."""
+
+import os
+import shutil
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, NoReturn
+
+import typer
+
+from vastgpu.config import Settings
+from vastgpu.core import rental, vastai
+from vastgpu.core.project import CONFIG_PATH, load_project
+from vastgpu.core.rental import Ctx
+from vastgpu.core.store import Store, summarize
+from vastgpu.core.vastai import VastaiError, VastgpuError
+
+app = typer.Typer(
+    no_args_is_help=True,
+    add_completion=False,
+    help="Rent GPUs on vast.ai through the official vastai CLI, carefully.",
+)
+
+StageOpt = Annotated[str, typer.Option("--stage", help="Stage name from gpu/vastai.toml.")]
+OfferOpt = Annotated[int, typer.Option("--offer", help="Offer id from `vastgpu offers`.")]
+MaxDphOpt = Annotated[float, typer.Option("--max-dph", help="Most $/hour you accept.")]
+MaxHoursOpt = Annotated[
+    float | None,
+    typer.Option("--max-hours", help="Watchdog deadline; defaults to the stage's max_hours."),
+]
+YesOpt = Annotated[bool, typer.Option("--yes", help="Confirm the purchase.")]
+
+
+def fail(msg: str) -> NoReturn:
+    typer.echo(f"error: {msg}", err=True)
+    raise typer.Exit(1)
+
+
+@app.callback()
+def main_callback(
+    ctx: typer.Context,
+    project: Annotated[
+        Path, typer.Option("--project", help="Project dir holding gpu/vastai.toml.")
+    ] = Path("."),
+) -> None:
+    ctx.obj = project.resolve()
+
+
+def _ctx(ctx: typer.Context) -> Ctx:
+    project_dir: Path = ctx.obj
+    settings = Settings()
+    try:
+        config = load_project(project_dir)
+    except VastgpuError as e:
+        fail(str(e))
+    return Ctx(project_dir, config, settings, Store(settings.home))
+
+
+def _guard[T](fn: Callable[[], T]) -> T:
+    try:
+        return fn()
+    except VastgpuError as e:
+        fail(str(e))
+
+
+@app.command()
+def check(
+    ctx: typer.Context,
+    online: Annotated[
+        bool, typer.Option("--online", help="Also confirm the key with a read-only call.")
+    ] = False,
+) -> None:
+    """Check vastai, the API key (exists, never read), ssh, rsync and vastai.toml."""
+    ok = True
+
+    def line(good: bool, text: str) -> None:
+        nonlocal ok
+        ok = ok and good
+        typer.echo(f"{'ok  ' if good else 'FAIL'}  {text}")
+
+    try:
+        version = vastai.version()
+        note = (
+            ""
+            if version == vastai.CONFIRMED_VERSION
+            else (
+                f" (vastgpu was checked against {vastai.CONFIRMED_VERSION}; parsers refuse "
+                "unknown output)"
+            )
+        )
+        line(True, f"vastai {version} at {shutil.which('vastai')}{note}")
+    except VastaiError as e:
+        line(False, str(e))
+
+    # Where vastai looks for the key: VAST_API_KEY, else $XDG_CONFIG_HOME/vastai/vast_api_key
+    # (vastai 1.10.0 cli/main.py:154 and cli/util.py:177). Existence only; never read.
+    key_file = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    key_file = key_file / "vastai" / "vast_api_key"
+    if os.environ.get("VAST_API_KEY"):
+        line(True, "API key configured (VAST_API_KEY is set)")
+    elif key_file.is_file():
+        line(True, f"API key configured ({key_file} exists)")
+    else:
+        line(False, "no API key: run `vastai set api-key <key>` in your own terminal")
+
+    if online:
+        try:
+            vastai.list_instances()
+            line(True, "key accepted")
+        except VastaiError as e:
+            # Only the error class, never the message: it could echo account details.
+            line(
+                False,
+                f"key check failed: HTTP {e.status_code}"
+                if e.status_code
+                else "key check failed: unexpected output from vastai show instances",
+            )
+
+    for tool, why in (("ssh", "run and push"), ("rsync", "vastai copy runs rsync")):
+        found = shutil.which(tool)
+        line(found is not None, f"{tool} {'at ' + found if found else 'not on PATH'} ({why})")
+
+    project_dir: Path = ctx.obj
+    try:
+        config = load_project(project_dir)
+        stages = ", ".join(s.name for s in config.stages)
+        line(True, f"{project_dir / CONFIG_PATH}: project {config.project}, stages {stages}")
+    except VastgpuError as e:
+        line(False, str(e))
+    if not ok:
+        raise typer.Exit(1)
+
+
+@app.command()
+def offers(
+    ctx: typer.Context,
+    stage: StageOpt,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 10,
+) -> None:
+    """Search offers that fit a stage, cheapest first."""
+    c = _ctx(ctx)
+    found = _guard(lambda: rental.find_offers(c, stage, limit))
+    if not found:
+        typer.echo("no offers match this stage right now")
+        return
+    typer.echo(f"{'id':>10}  {'gpu':<16} {'n':>2}  {'$/h':>8}  {'rel':>6}  {'CUDA':>5}  location")
+    for o in found:
+        rel = f"{o.reliability:.4f}" if o.reliability is not None else "?"
+        typer.echo(
+            f"{o.id:>10}  {o.gpu_name:<16} {o.num_gpus:>2}  {o.dph:>8.4f}  {rel:>6}  "
+            f"{o.cuda:>5g}  {o.geolocation or '?'}"
+        )
+    typer.echo(f"($/h is dph_total priced with the stage's {c.stage(stage).disk_gb} GB disk)")
+
+
+@app.command()
+def up(
+    ctx: typer.Context,
+    stage: StageOpt,
+    offer: OfferOpt,
+    max_dph: MaxDphOpt,
+    max_hours: MaxHoursOpt = None,
+    yes: YesOpt = False,
+) -> None:
+    """Rent one instance for a stage (a purchase: needs --yes)."""
+    c = _ctx(ctx)
+    _guard(lambda: rental.up(c, stage, offer, max_dph, max_hours, yes))
+
+
+@app.command()
+def push(ctx: typer.Context, stage: StageOpt) -> None:
+    """Ship committed code (git archive HEAD) of the project and its extra repos."""
+    c = _ctx(ctx)
+    _guard(lambda: rental.push(c, stage))
+
+
+@app.command()
+def run(ctx: typer.Context, stage: StageOpt) -> None:
+    """Run setup and run over ssh; exits with the remote exit code."""
+    c = _ctx(ctx)
+    raise typer.Exit(_guard(lambda: rental.run(c, stage)))
+
+
+@app.command()
+def pull(ctx: typer.Context, stage: StageOpt) -> None:
+    """Copy the stage's results paths back into the project."""
+    c = _ctx(ctx)
+    _guard(lambda: rental.pull(c, stage))
+
+
+@app.command()
+def down(ctx: typer.Context, stage: StageOpt) -> None:
+    """Destroy the stage's instance and close its ledger entry."""
+    c = _ctx(ctx)
+    _guard(lambda: rental.down(c, stage))
+
+
+@app.command("run-all")
+def run_all(
+    ctx: typer.Context,
+    stage: StageOpt,
+    offer: OfferOpt,
+    max_dph: MaxDphOpt,
+    max_hours: MaxHoursOpt = None,
+    yes: YesOpt = False,
+) -> None:
+    """up, push, run, pull, then down on every exit path."""
+    c = _ctx(ctx)
+    raise typer.Exit(_guard(lambda: rental.run_all(c, stage, offer, max_dph, max_hours, yes)))
+
+
+@app.command()
+def ledger(
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
+) -> None:
+    """Every rental with its real price, hours and cost. Open rentals are flagged."""
+    store = Store(Settings().home)
+    summary = _guard(lambda: summarize(store.records(), datetime.now(UTC)))
+    if as_json:
+        typer.echo(summary.model_dump_json(indent=2))
+    else:
+        typer.echo(
+            f"{'start (UTC)':<16}  {'end (UTC)':<16}  {'label':<24} {'instance':>9} "
+            f"{'offer':>9} {'$/h':>8} {'hours':>7} {'cost':>8}"
+        )
+        for r in summary.rentals:
+            end = f"{r.ended_at:%Y-%m-%d %H:%M}" if r.ended_at else "OPEN"
+            typer.echo(
+                f"{r.started_at:%Y-%m-%d %H:%M}  {end:<16}  {r.label:<24} {r.instance_id:>9} "
+                f"{r.offer_id:>9} {r.dph:>8.4f} {r.hours:>7.3f} {r.cost:>8.2f}"
+            )
+        closed = len(summary.rentals) - summary.open_count
+        typer.echo(
+            f"total: {closed} closed rental(s), {summary.closed_hours:.3f} h, "
+            f"${summary.closed_cost:.2f}"
+        )
+    for r in summary.rentals:
+        if r.open:
+            typer.echo(
+                f"!!! OPEN RENTAL: {r.label} instance {r.instance_id} since "
+                f"{r.started_at:%Y-%m-%d %H:%M} UTC, {r.hours:.2f} h and ~${r.cost:.2f} so far. "
+                f"It may still be billing: vastgpu --project {r.project_dir} down "
+                f"--stage {r.stage}",
+                err=True,
+            )
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()

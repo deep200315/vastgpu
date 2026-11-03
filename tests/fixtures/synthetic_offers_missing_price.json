@@ -1,0 +1,5 @@
+[
+  {"_synthetic": "hand-written for tests from docs.vast.ai shapes; not real vast.ai data",
+   "id": 1001, "gpu_name": "H100 SXM", "num_gpus": 1, "gpu_ram": 81559, "disk_space": 250.0,
+   "cuda_max_good": 13.2, "reliability": 0.9951}
+]

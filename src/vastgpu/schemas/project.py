@@ -1,0 +1,221 @@
+"""The project config, `<project>/gpu/vastai.toml`."""
+
+import re
+import string
+from pathlib import PurePosixPath
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+SLUG = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+# vast.ai gpu_name values with underscores for spaces, e.g. H100_SXM, RTX_4090.
+GPU_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+REMOTE_DIR = re.compile(r"^/[A-Za-z0-9._/-]+$")
+REPO_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+# One `field op value` term for `vastai search offers`.
+QUERY_TERM = re.compile(
+    r"^[a-z0-9_]+(\s*(==|!=|<=|>=|=|<|>)\s*[^\s\[\]]+|\s+(in|notin)\s+\[[^\]]+\])$"
+)
+# Fields vastgpu sets from the stage; extra_query must not override them.
+RESERVED_QUERY_FIELDS = {
+    "id",
+    "num_gpus",
+    "gpu_name",
+    "gpu_ram",
+    "disk_space",
+    "cuda_vers",
+    "cuda_max_good",
+}
+# Placeholders `run` fills in stage env values.
+ENV_PLACEHOLDERS = frozenset({"dph", "instance_id", "offer_id", "label", "git_commit", "date"})
+
+PositiveFloat = Annotated[float, Field(gt=0)]
+PositiveInt = Annotated[int, Field(gt=0)]
+
+
+def check_image_pinned(image: str) -> str:
+    """Accept `repo:tag` (tag not `latest`) or `repo[:tag]@sha256:<64 hex>`."""
+    ref, _, digest = image.partition("@")
+    if digest:
+        if not DIGEST.match(digest):
+            raise ValueError(f"image {image!r}: digest must be sha256:<64 lowercase hex>")
+        return image
+    # The tag is after the last ':' of the last path part (a ':' earlier is a registry port).
+    last = ref.rsplit("/", 1)[-1]
+    if ":" not in last:
+        raise ValueError(f"image {image!r} has no tag; pin a version tag or a digest")
+    if last.rsplit(":", 1)[1] in ("", "latest"):
+        raise ValueError(f"image {image!r} uses :latest; pin a version tag or a digest")
+    return image
+
+
+def check_remote_dir(value: str) -> str:
+    path = PurePosixPath(value)
+    if str(path) in ("/", "/root"):
+        raise ValueError("remote_dir must not be / or /root (vast.ai copy warns against both)")
+    if not REMOTE_DIR.match(value) or ".." in path.parts:
+        raise ValueError(f"remote_dir {value!r} must be an absolute path without '..' or spaces")
+    return str(path)
+
+
+def env_placeholders(value: str) -> set[str]:
+    """The placeholder names in an env value; raise on anything other than {name}."""
+    names = set()
+    for _, name, spec, conversion in string.Formatter().parse(value):
+        if name is None:
+            continue
+        if spec or conversion:
+            raise ValueError(f"env value {value!r}: use plain {{{name}}}, without format specs")
+        names.add(name)
+    return names
+
+
+class Stage(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    description: str = Field(min_length=1)
+    gpu_names: list[str] = Field(min_length=1)
+    num_gpus: PositiveInt
+    min_gpu_ram_gb: PositiveFloat
+    min_cuda: PositiveFloat
+    disk_gb: PositiveInt
+    image: str
+    setup: str = Field(min_length=1)
+    run: str = Field(min_length=1)
+    results: list[str] = Field(default_factory=list)
+    max_hours: PositiveFloat
+    extra_query: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _slug(cls, v: str) -> str:
+        if not SLUG.match(v):
+            raise ValueError(f"stage name {v!r} must be a slug (a-z, 0-9, '-')")
+        return v
+
+    @field_validator("gpu_names")
+    @classmethod
+    def _gpu_names(cls, v: list[str]) -> list[str]:
+        for name in v:
+            if not GPU_NAME.match(name):
+                raise ValueError(f"gpu name {name!r}: use vast.ai names with underscores")
+        if len(set(v)) != len(v):
+            raise ValueError("gpu_names has duplicates")
+        return v
+
+    @field_validator("image")
+    @classmethod
+    def _image(cls, v: str) -> str:
+        return check_image_pinned(v)
+
+    @field_validator("results")
+    @classmethod
+    def _results(cls, v: list[str]) -> list[str]:
+        for item in v:
+            path = PurePosixPath(item)
+            if not item or path.is_absolute() or ".." in path.parts or str(path) == ".":
+                raise ValueError(f"results path {item!r} must be relative and without '..'")
+            if ":" in item:
+                raise ValueError(f"results path {item!r} must not contain ':'")
+        if len(set(v)) != len(v):
+            raise ValueError("results has duplicates")
+        return v
+
+    @field_validator("extra_query")
+    @classmethod
+    def _extra_query(cls, v: list[str]) -> list[str]:
+        for term in v:
+            if not QUERY_TERM.match(term):
+                raise ValueError(f"extra_query term {term!r} is not one `field op value`")
+            field = re.split(r"[\s=!<>]", term, maxsplit=1)[0]
+            if field in RESERVED_QUERY_FIELDS:
+                raise ValueError(f"extra_query must not set {field!r}; it comes from the stage")
+        return v
+
+    @field_validator("env")
+    @classmethod
+    def _env(cls, v: dict[str, str]) -> dict[str, str]:
+        for key, value in v.items():
+            if not ENV_NAME.match(key) or key.startswith("VASTGPU_"):
+                raise ValueError(
+                    f"env name {key!r} is invalid or uses the reserved VASTGPU_ prefix"
+                )
+            unknown = env_placeholders(value) - ENV_PLACEHOLDERS
+            if unknown:
+                allowed = ", ".join(f"{{{p}}}" for p in sorted(ENV_PLACEHOLDERS))
+                raise ValueError(
+                    f"env {key}: unknown placeholder(s) {sorted(unknown)}; use {allowed}"
+                )
+        return v
+
+
+class ExtraRepo(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    path: str  # a local git repo, relative to the project dir
+    remote_dir: str
+
+    @field_validator("path")
+    @classmethod
+    def _path(cls, v: str) -> str:
+        if not v or PurePosixPath(v).is_absolute():
+            raise ValueError(f"extra_repo path {v!r} must be relative to the project dir")
+        if not REPO_NAME.match(PurePosixPath(v).name) or PurePosixPath(v).name == "..":
+            raise ValueError(f"extra_repo path {v!r} must end in a plain directory name")
+        return v
+
+    @field_validator("remote_dir")
+    @classmethod
+    def _remote_dir(cls, v: str) -> str:
+        return check_remote_dir(v)
+
+    @property
+    def name(self) -> str:
+        return PurePosixPath(self.path).name
+
+
+class ProjectConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+
+    project: str
+    remote_dir: str
+    stages: list[Stage] = Field(alias="stage", min_length=1)
+    extra_repos: list[ExtraRepo] = Field(alias="extra_repo", default_factory=list)
+
+    @field_validator("project")
+    @classmethod
+    def _slug(cls, v: str) -> str:
+        if not SLUG.match(v):
+            raise ValueError(f"project {v!r} must be a slug (a-z, 0-9, '-')")
+        return v
+
+    @field_validator("remote_dir")
+    @classmethod
+    def _remote_dir(cls, v: str) -> str:
+        return check_remote_dir(v)
+
+    @model_validator(mode="after")
+    def _unique(self) -> "ProjectConfig":
+        names = [s.name for s in self.stages]
+        if len(set(names)) != len(names):
+            raise ValueError(f"stage names must be unique, got {names}")
+        repo_names = [r.name for r in self.extra_repos]
+        if len(set(repo_names)) != len(repo_names):
+            raise ValueError(f"extra_repo directory names must be unique, got {repo_names}")
+        dirs = [self.remote_dir, *(r.remote_dir for r in self.extra_repos)]
+        if len(set(dirs)) != len(dirs):
+            raise ValueError(f"remote_dir values must be unique, got {dirs}")
+        return self
+
+    def stage(self, name: str) -> Stage:
+        for stage in self.stages:
+            if stage.name == name:
+                return stage
+        raise KeyError(name)
+
+    def label(self, stage: str) -> str:
+        return f"{self.project}-{stage}"

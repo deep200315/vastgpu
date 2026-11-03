@@ -1,0 +1,113 @@
+"""vastgpu's home: the append-only ledger, per-label state files, logs."""
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from vastgpu.core.vastai import VastgpuError
+from vastgpu.schemas.records import (
+    LEDGER_RECORD,
+    DownRecord,
+    InstanceState,
+    LedgerSummary,
+    Rental,
+    UpRecord,
+)
+
+
+class Store:
+    def __init__(self, home: Path) -> None:
+        self.home = home.expanduser()
+        self.ledger_path = self.home / "ledger.jsonl"
+        self.instances_dir = self.home / "instances"
+        self.logs_dir = self.home / "logs"
+        self.tmp_dir = self.home / "tmp"
+        self.known_hosts_dir = self.home / "known_hosts"
+
+    def ensure(self) -> None:
+        for d in (self.instances_dir, self.logs_dir, self.tmp_dir, self.known_hosts_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+    # state files -------------------------------------------------------------
+
+    def state_path(self, label: str) -> Path:
+        return self.instances_dir / f"{label}.json"
+
+    def read_state(self, label: str) -> InstanceState | None:
+        path = self.state_path(label)
+        if not path.exists():
+            return None
+        try:
+            return InstanceState.model_validate_json(path.read_text())
+        except ValidationError as e:
+            raise VastgpuError(f"{path} is corrupt; fix or remove it by hand:\n{e}") from None
+
+    def write_state(self, state: InstanceState) -> None:
+        self.ensure()
+        path = self.state_path(state.label)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(state.model_dump_json(indent=2) + "\n")
+        os.replace(tmp, path)
+
+    def clear_state(self, label: str) -> None:
+        self.state_path(label).unlink(missing_ok=True)
+
+    # ledger ------------------------------------------------------------------
+
+    def append(self, record: UpRecord | DownRecord) -> None:
+        self.ensure()
+        with self.ledger_path.open("a") as f:
+            f.write(record.model_dump_json() + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def records(self) -> list[UpRecord | DownRecord]:
+        if not self.ledger_path.exists():
+            return []
+        out = []
+        for n, line in enumerate(self.ledger_path.read_text().splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                out.append(LEDGER_RECORD.validate_json(line))
+            except ValidationError as e:
+                raise VastgpuError(f"{self.ledger_path} line {n} is corrupt:\n{e}") from None
+        return out
+
+
+def summarize(records: list[UpRecord | DownRecord], now: datetime) -> LedgerSummary:
+    downs = {r.instance_id: r for r in records if isinstance(r, DownRecord)}
+    rentals = []
+    for up in (r for r in records if isinstance(r, UpRecord)):
+        down = downs.get(up.instance_id)
+        if down is not None:
+            ended, hours, cost = down.ended_at, down.hours, down.cost
+        else:
+            ended, hours = None, max(0.0, (now - up.started_at).total_seconds() / 3600)
+            cost = up.dph * hours
+        rentals.append(
+            Rental(
+                label=up.label,
+                project_dir=up.project_dir,
+                stage=up.stage,
+                instance_id=up.instance_id,
+                offer_id=up.offer_id,
+                dph=up.dph,
+                started_at=up.started_at,
+                ended_at=ended,
+                hours=hours,
+                cost=cost,
+                open=down is None,
+            )
+        )
+    closed = [r for r in rentals if not r.open]
+    still_open = [r for r in rentals if r.open]
+    return LedgerSummary(
+        rentals=rentals,
+        closed_hours=sum(r.hours for r in closed),
+        closed_cost=sum(r.cost for r in closed),
+        open_count=len(still_open),
+        open_cost_so_far=sum(r.cost for r in still_open),
+    )

@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Fake `vastai` for tests. It never touches the network.
+
+It appends its argv as one JSON line to $FAKE_VASTAI_LOG and answers from the scenario in
+$FAKE_VASTAI_SCENARIO (a JSON object, below). Output shapes follow vastai 1.10.0 with --raw:
+JSON on stdout, HTTP errors as {"error": true, ...} on stderr with exit code 0.
+
+Scenario keys (all optional):
+  search          fixture file for `search offers`
+  create          fixture file for `create instance`
+  show            list of fixture files for `show instance`, served in order (last repeats)
+  show_after_destroy  fixture for `show instance` once destroy was called
+  show_instances  fixture file for `show instances`
+  stderr          {"<verb object>": fixture file}: print it on stderr instead of answering
+  ssh_url         text for `ssh-url`
+  remote_files    results paths that exist on the instance (pull creates them locally)
+"""
+
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+with open(os.environ["FAKE_VASTAI_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\n")
+
+if argv == ["--version"]:
+    print("1.10.0")
+    sys.exit(0)
+
+state = Path(os.environ["FAKE_VASTAI_STATE"])
+fixtures = Path(os.environ["FAKE_VASTAI_FIXTURES"])
+scenario = json.loads(Path(os.environ["FAKE_VASTAI_SCENARIO"]).read_text())
+args = [a for a in argv if a != "--raw"]
+command = " ".join(args[:2])
+
+
+def emit(name: str, stream=sys.stdout) -> None:
+    stream.write((fixtures / name).read_text())
+
+
+if command in scenario.get("stderr", {}):
+    emit(scenario["stderr"][command], sys.stderr)
+    sys.exit(0)
+
+if command == "search offers":
+    emit(scenario["search"])
+elif command == "create instance":
+    onstart = args[args.index("--onstart") + 1]
+    shutil.copy(onstart, state / "onstart.sh")
+    emit(scenario["create"])
+elif command == "show instance":
+    if (state / "destroyed").exists():
+        emit(scenario.get("show_after_destroy", "synthetic_instance_gone.json"))
+    else:
+        counter = state / "show_count"
+        n = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(n + 1))
+        files = scenario["show"]
+        emit(files[min(n, len(files) - 1)])
+elif command == "destroy instance":
+    (state / "destroyed").write_text(args[2])
+    # vastai 1.10.0 prints nothing here with --raw (instances.py:248).
+elif command == "show instances":
+    emit(scenario["show_instances"])
+elif args[0] == "ssh-url":
+    print(scenario.get("ssh_url", "ssh://root@127.0.0.1:2222"))
+elif args[0] == "copy":
+    src, dst = args[1], args[2]
+    print(f"copying {src} {dst}")
+    print(f"rsync -arz -v --progress --rsh=ssh -e 'ssh -p 2222' {src} {dst}")
+    if dst.startswith("local:"):
+        remote_path = src.split(":", 1)[1]
+        name = remote_path.rsplit("/", 1)[1]
+        rel = next((p for p in scenario.get("remote_files", []) if remote_path.endswith("/" + p)), None)
+        if rel is None:
+            sys.stderr.write(
+                f'rsync: [sender] link_stat "{remote_path}" failed: No such file or directory (2)\n'
+                "rsync error: some files/attrs were not transferred (code 23)\n"
+            )
+        else:
+            target = Path(dst.split(":", 1)[1]) / name
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "pulled.txt").write_text("synthetic result\n")
+else:
+    sys.stderr.write(json.dumps({"error": True, "status_code": 0, "msg": f"fake: {command}"}))
+    sys.exit(0)

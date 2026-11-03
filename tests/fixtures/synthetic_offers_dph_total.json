@@ -1,0 +1,11 @@
+[
+  {"_synthetic": "hand-written for tests from docs.vast.ai shapes; not real vast.ai data",
+   "id": 1001, "gpu_name": "H100 SXM", "num_gpus": 1, "gpu_ram": 81559, "disk_space": 250.0,
+   "dph_total": 2.1, "dph_base": 2.0, "cuda_max_good": 13.2, "reliability": 0.9951,
+   "geolocation": "Sweden, SE", "machine_id": 5101, "rentable": true, "verified": true,
+   "direct_port_count": 40, "inet_down": 900.5},
+  {"_synthetic": "hand-written for tests from docs.vast.ai shapes; not real vast.ai data",
+   "id": 1002, "gpu_name": "H100 SXM", "num_gpus": 1, "gpu_ram": 81559, "disk_space": 400.0,
+   "dph_total": 2.6, "dph_base": 2.5, "cuda_max_good": 13.0, "reliability": 0.9902,
+   "geolocation": "Texas, US", "machine_id": 5102, "rentable": true, "verified": true}
+]
