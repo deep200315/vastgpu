@@ -1,7 +1,9 @@
 """The files `push` uploads for a Kaggle stage: the code dataset's metadata, and the private
 script kernel (its metadata and the one Python file it runs).
 
-The kernel unpacks the committed code from the dataset, runs the stage's setup and run with
+Kaggle unpacks an uploaded .tar.gz into a folder named after it (seen on the first real run,
+2026-11-03: the dataset listed vastgpu-<repo>-<sha>/... and no archive), so the kernel takes
+either form. It places the committed code, runs the stage's setup and run with
 the VASTGPU_* variables, and copies the results paths into the output directory, which
 `kaggle kernels output` downloads. It always exits 0 and writes vastgpu-exit.json, so the output
 and the stage's own exit code can be pulled even when the stage fails.
@@ -83,6 +85,7 @@ VASTGPU_KAGGLE_INPUT / _WORKING / _BASE move the three directories (to run it ou
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -99,10 +102,10 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def find(name):
+def find(name, want_dir):
     # Where Kaggle mounts a dataset is not documented, so search the whole input tree.
-    for root, _, files in os.walk(INPUT):
-        if name in files:
+    for root, dirs, files in os.walk(INPUT):
+        if name in (dirs if want_dir else files):
             return Path(root) / name
     return None
 
@@ -116,14 +119,41 @@ def unpack(archive, dest):
             tar.extractall(dest)
 
 
+def copy_unpacked(folder, dest):
+    # Kaggle unpacks an uploaded .tar.gz into a folder named after it, on a read-only mount:
+    # copy it and make the copy writable (setup may create a .venv or a build dir in it).
+    shutil.copytree(folder, dest, dirs_exist_ok=True)
+    for root, dirs, files in os.walk(dest):
+        for name in dirs:
+            path = os.path.join(root, name)
+            os.chmod(path, os.stat(path).st_mode | stat.S_IRWXU)
+        for name in files:
+            path = os.path.join(root, name)
+            if not os.path.islink(path):
+                os.chmod(path, os.stat(path).st_mode | stat.S_IRUSR | stat.S_IWUSR)
+    os.chmod(dest, os.stat(dest).st_mode | stat.S_IRWXU)
+
+
+def place(item):
+    dest = BASE / item["remote_dir"].lstrip("/")
+    archive = find(item["file"], want_dir=False)
+    if archive is not None:
+        unpack(archive, dest)
+        return
+    folder = find(item["file"][: -len(".tar.gz")], want_dir=True)
+    if folder is not None:
+        copy_unpacked(folder, dest)
+        return
+    raise RuntimeError(
+        item["file"] + " is not in the dataset under " + str(INPUT) + ", packed or unpacked"
+    )
+
+
 def main():
     report = {{"started_at": now(), "exit_code": None, "missing_results": [], "error": None}}
     try:
         for item in CONFIG["archives"]:
-            found = find(item["file"])
-            if found is None:
-                raise RuntimeError(item["file"] + " is not in the dataset under " + str(INPUT))
-            unpack(found, BASE / item["remote_dir"].lstrip("/"))
+            place(item)
         project = BASE / CONFIG["remote_dir"].lstrip("/")
         env = dict(os.environ)
         env.update(CONFIG["env"])

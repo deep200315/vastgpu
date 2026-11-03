@@ -126,9 +126,10 @@ def _upload(args: list[str], success: str, what: str) -> None:
 
 
 def dataset_create(folder: Path) -> None:
-    """A new private dataset from folder (dataset-metadata.json plus files). Never --public."""
+    """A new private dataset from folder (dataset-metadata.json plus files). Never --public;
+    -t keeps tabular files as they are (by default Kaggle converts them to CSV)."""
     _upload(
-        ["datasets", "create", "-p", str(folder), "-q"],
+        ["datasets", "create", "-p", str(folder), "-t", "-q"],
         "Your private Dataset is being created",
         "datasets create",
     )
@@ -136,7 +137,7 @@ def dataset_create(folder: Path) -> None:
 
 def dataset_version(folder: Path, message: str) -> None:
     _upload(
-        ["datasets", "version", "-p", str(folder), "-m", message, "-q"],
+        ["datasets", "version", "-p", str(folder), "-m", message, "-t", "-q"],
         "Dataset version is being created",
         "datasets version",
     )

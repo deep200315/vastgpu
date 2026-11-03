@@ -10,6 +10,8 @@ cites the source). Scenario keys in $FAKE_KAGGLE_SCENARIO (all optional):
   kernel_statuses    `kernels status` answers, served in order (last repeats)
   failure_message    printed after the status, as `Failure message: "..."`
   output_files       {relative path: text} that `kernels output` writes
+  unpack_archives    unpack each uploaded .tar.gz into a folder named after it and drop the
+                     archive, read-only, as Kaggle did on the first real run (default false)
 FAKE_KAGGLE_RUN_SCRIPT=1 makes `kernels output` run the pushed vastgpu_run.py against the
 uploaded dataset, as Kaggle would, writing its output and log instead of output_files.
 """
@@ -19,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 argv = sys.argv[1:]
@@ -61,7 +64,16 @@ elif argv[:2] in (["datasets", "create"], ["datasets", "version"]):
     counters["dataset_version"] = exists + 1
     counters["dataset_statuses"] = 0
     save()
-    shutil.copytree(folder, state / f"dataset-v{exists + 1}")
+    uploaded = state / f"dataset-v{exists + 1}"
+    shutil.copytree(folder, uploaded)
+    if scenario.get("unpack_archives"):
+        for archive in uploaded.glob("*.tar.gz"):
+            target = uploaded / archive.name[: -len(".tar.gz")]
+            with tarfile.open(archive) as tar:
+                tar.extractall(target, filter="data")
+            archive.unlink()
+        for path in sorted(uploaded.rglob("*"), reverse=True):  # a read-only mount
+            path.chmod(0o555 if path.is_dir() else 0o444)
     if argv[1] == "create":
         print(scenario.get("create_output", "Your private Dataset is being created. Please "
                            "check progress at https://www.kaggle.com/datasets/owner/x"))

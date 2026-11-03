@@ -9,9 +9,10 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.4.1 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.4.2 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
-the e2e tests from leaving `vastgpu run-all` processes behind).
+the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
+the folders Kaggle unpacks uploads into).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -208,7 +209,7 @@ Set `VASTGPU_KAGGLE_USER` to the Kaggle username: it names the dataset and kerne
 
 | Command | What it does |
 | --- | --- |
-| `push --stage S --yes` | Refuses a dirty tree, then `git archive HEAD` of the project and its extra repos into one folder with `dataset-metadata.json`, and `kaggle datasets create` (first time; never `--public`) or `kaggle datasets version -m "<project> @ <sha>"`. It polls `kaggle datasets status --format json` until the new version is `ready` (`VASTGPU_KAGGLE_DATASET_TIMEOUT_S`, 1800 s), then `kaggle kernels push -p <dir> -t <timeout_hours x 3600>` with a private script kernel (`kernel-metadata.json`: `is_private`, `enable_gpu`, `enable_internet`, `machine_shape`, `dataset_sources`). State goes to `$VASTGPU_HOME/kaggle/<label>.json`. |
+| `push --stage S --yes` | Refuses a dirty tree, then `git archive HEAD` of the project and its extra repos into one folder with `dataset-metadata.json`, and `kaggle datasets create -t` (first time; never `--public`) or `kaggle datasets version -t -m "<project> @ <sha>"`. It polls `kaggle datasets status --format json` until the new version is `ready` (`VASTGPU_KAGGLE_DATASET_TIMEOUT_S`, 1800 s), then `kaggle kernels push -p <dir> -t <timeout_hours x 3600>` with a private script kernel (`kernel-metadata.json`: `is_private`, `enable_gpu`, `enable_internet`, `machine_shape`, `dataset_sources`). State goes to `$VASTGPU_HOME/kaggle/<label>.json`. |
 | `status --stage S` | `kaggle kernels status`: QUEUED, RUNNING, COMPLETE, ERROR, CANCEL_REQUESTED, CANCEL_ACKNOWLEDGED or NEW_SCRIPT, with Kaggle's failure message. |
 | `pull --stage S` | Refuses until the kernel is COMPLETE, ERROR or CANCEL_ACKNOWLEDGED, then `kaggle kernels output -p <tmp> -o` and copies each results path into the project, keeps the kernel log in `$VASTGPU_HOME/logs/`, writes a `kaggle` ledger record, clears the state, and runs `after_pull` if any results came back. Exits with the stage's exit code (1 if unknown) or after_pull's failure. |
 | `run-all --stage S --yes` | push, then `status` every `VASTGPU_KAGGLE_POLL_SECONDS` (60) until done or `timeout_hours` plus `VASTGPU_KAGGLE_QUEUE_TIMEOUT_S` (3600 s), then pull. Ctrl-C only stops watching: the kernel keeps running on Kaggle and can be pulled later. |
@@ -236,10 +237,12 @@ line (and refuses any answer that says the dataset is public); `kernels status` 
 `<id> has status "KernelWorkerStatus.<NAME>"`; `kernels output` saves the log as
 `<kernel-slug>.log`; `datasets status --format json` prints the status and version number.
 
-Not confirmed until the first real run: where Kaggle mounts the dataset (hence the search),
-the temp dir's size (a project with torch needs several GB), whether a session's quota counts
-queue time, and whether Kaggle unpacks an uploaded `.tar.gz` (the script needs it packed; if it
-comes unpacked, the archive is not found and `vastgpu-exit.json` says so).
+Kaggle unpacks an uploaded `.tar.gz` into a folder named after it, on a read-only mount (Project
+3's first run, 2026-11-03: the dataset listed `vastgpu-<repo>-<sha>/...` and no archive). Since
+0.4.2 the script takes either the archive or that folder, copies the folder and makes the copy
+writable; uploads pass `-t` so Kaggle keeps tabular files as they are. Still not confirmed: where
+Kaggle mounts the dataset (hence the search), the temp dir's size (a project with torch needs
+several GB), and whether a session's quota counts queue time. The Kaggle image runs Python 3.13.
 
 ## Environment on the instance (`run`)
 
@@ -347,7 +350,7 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
   stops at collection otherwise), and `contract` is added on top. `make test-counts`: 82 unit,
-  66 integration, 4 e2e, 3 live, 26 contract.
+  67 integration, 4 e2e, 3 live, 26 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

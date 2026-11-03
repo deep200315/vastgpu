@@ -420,3 +420,24 @@ def test_cpu_sessions_spend_no_gpu_quota_in_the_ledger(
     assert meta["enable_gpu"] is False
     summary = json.loads(kg.invoke("ledger", "--json").output)
     assert summary["kaggle_hours_last_7_days"] == 0.0
+
+
+@pytest.mark.integration
+def test_the_script_takes_the_folders_kaggle_unpacks_uploads_into(
+    kg: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (first real Kaggle run): the dataset held vastgpu-<repo>-<sha>/ folders on a
+    read-only mount, not the uploaded archives, and the script stopped in 8 s."""
+    kg.write_toml(KAGGLE_TOML.replace('setup = "echo setup-ran"', 'setup = "touch writable"'))
+    kg.kaggle_scenario(unpack_archives=True)
+    monkeypatch.setenv("FAKE_KAGGLE_RUN_SCRIPT", "1")
+    result = kg.invoke("run-all", *STAGE, "--yes")
+    assert result.exit_code == 0, result.output
+    uploaded = kg.kaggle_state / "dataset-v1"
+    assert not list(uploaded.glob("*.tar.gz"))
+    assert [p.name for p in uploaded.iterdir() if p.is_dir()][0].startswith("vastgpu-pe-")
+    assert (kg.project / "results" / "out.txt").read_text() == "kaggle pe-tbench NvidiaTeslaT4\n"
+    (record,) = kg.ledger_lines()
+    assert (record["status"], record["exit_code"]) == ("COMPLETE", 0)
+    (create,) = by_verb(kg, "datasets", "create")
+    assert "-t" in create  # tabular files are kept as they are
