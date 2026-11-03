@@ -6,7 +6,7 @@ import tomllib
 
 import pytest
 
-from tests.conftest import FIXTURES, PROJECT_TOML, Fake
+from tests.conftest import FIXTURES, INSTANCE_ID, PROJECT_TOML, WATCHDOG_KEY, Fake
 from vastgpu.core import vastai
 from vastgpu.core.project import offer_problems, stage_query
 from vastgpu.schemas.project import ProjectConfig
@@ -28,9 +28,11 @@ def vm_stage(**changes: object) -> dict[str, object]:
 
 
 @pytest.fixture
-def vm(fake: Fake) -> Fake:
+def vm(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> Fake:
     fake.write_toml(VM_TOML)
-    fake.scenario(search="synthetic_offers_vm.json")
+    fake.scenario(search="synthetic_offers_vm.json", vm_needs_credentials=True)
+    fake.watchdog_key()
+    monkeypatch.setenv("FAKE_SSH_FILES", str(fake.root / "remote-files"))
     return fake
 
 
@@ -139,3 +141,67 @@ def test_vm_false_keeps_vm_machines_out_and_unset_allows_both() -> None:
     assert offer_problems(container, vm_machine, 1.5) == [
         "the machine is set up for VMs and the stage says vm = false"
     ]
+
+
+@pytest.mark.integration
+def test_a_vm_stage_needs_the_watchdog_key_before_renting(vm: Fake) -> None:
+    (vm.home / "watchdog_api_key").unlink()
+    result = vm.invoke(*UP, "--yes")
+    assert result.exit_code == 1
+    assert "vastai create api-key --name vastgpu-watchdog" in result.output
+    assert vm.calls_named("create") == [] and vm.calls_named("search") == []
+    vm.watchdog_key(mode=0o640)
+    result = vm.invoke(*UP, "--yes")
+    assert "readable by others (mode 640)" in result.output
+    assert vm.calls_named("create") == []
+
+
+@pytest.mark.integration
+def test_up_on_a_vm_hands_its_watchdog_the_id_and_key_over_ssh(vm: Fake) -> None:
+    result = vm.invoke(*UP, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "VM: handed the watchdog its instance id and the destroy-only key" in result.output
+    got = vm.root / "remote-files" / str(INSTANCE_ID)
+    assert (got / "instance_id").read_text() == str(INSTANCE_ID)
+    assert (got / "api_key").read_text() == WATCHDOG_KEY  # the fake arms only after both
+    commands = [c[-1] for c in vm.ssh_calls()]
+    first_probe = next(i for i, c in enumerate(commands) if "vastgpu-watchdog armed" in c)
+    assert [c for c in commands[:first_probe] if "cat > " in c] == [
+        'umask 077 && mkdir -p "$(dirname /root/.vastgpu-watchdog/instance_id)" && '
+        "cat > /root/.vastgpu-watchdog/instance_id",
+        'umask 077 && mkdir -p "$(dirname /root/.vastgpu-watchdog/api_key)" && '
+        "cat > /root/.vastgpu-watchdog/api_key",
+    ]
+    onstart = (vm.state / "onstart.sh").read_text()
+    assert "VM: waiting for vastgpu to write the instance id and key" in onstart
+
+
+@pytest.mark.integration
+def test_the_watchdog_key_reaches_the_vm_and_nothing_else(vm: Fake) -> None:
+    vm.scenario(
+        search="synthetic_offers_vm.json", vm_needs_credentials=True, remote_files=["results"]
+    )
+    result = vm.invoke("run-all", *STAGE, "--offer", "2001", "--max-dph", "2.5", "--yes")
+    assert result.exit_code == 0, result.output
+    assert WATCHDOG_KEY not in result.output
+    key_file = vm.home / "watchdog_api_key"
+    places = [vm.home, vm.state, vm.project, vm.vastai_log, vm.ssh_log]
+    for place in places:
+        files = [place] if place.is_file() else [p for p in place.rglob("*") if p.is_file()]
+        for path in files:
+            if path != key_file:
+                assert WATCHDOG_KEY.encode() not in path.read_bytes(), path
+    remote = [p for p in (vm.root / "remote-files").rglob("*") if p.is_file()]
+    (delivered,) = [p for p in remote if p.read_bytes() == WATCHDOG_KEY.encode()]
+    assert delivered.name == "api_key"
+
+
+@pytest.mark.integration
+def test_a_container_stage_needs_no_key_and_hands_nothing_over(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_SSH_FILES", str(fake.root / "remote-files"))
+    result = fake.invoke("up", *STAGE, "--offer", "1001", "--max-dph", "2.5", "--yes")
+    assert result.exit_code == 0, result.output
+    assert not (fake.root / "remote-files").exists()
+    assert "CONTAINER_ID or CONTAINER_API_KEY is not set" in (fake.state / "onstart.sh").read_text()

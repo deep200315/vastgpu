@@ -9,7 +9,7 @@ from typing import Annotated, NoReturn
 import typer
 
 from vastgpu.config import Settings
-from vastgpu.core import kaggle, kaggle_run, pair, rental, vastai
+from vastgpu.core import kaggle, kaggle_run, pair, rental, vastai, watchdog
 from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.project import (
     CONFIG_PATH,
@@ -20,7 +20,7 @@ from vastgpu.core.project import (
 from vastgpu.core.rental import Ctx
 from vastgpu.core.store import Store, summarize
 from vastgpu.core.vastai import VastaiError, VastgpuError
-from vastgpu.schemas.project import KaggleStage, PairStage
+from vastgpu.schemas.project import KaggleStage, PairStage, Stage
 
 # The one clock every command uses; tests replace it with a fake one.
 CLOCK: Clock = SystemClock()
@@ -85,6 +85,13 @@ def _ctx(ctx: typer.Context) -> Ctx:
     return Ctx(project_dir, config, settings, Store(settings.home), CLOCK)
 
 
+def _stages_or_none(ctx: typer.Context) -> list[object]:
+    try:
+        return list(load_project(ctx.obj).stages)
+    except VastgpuError:
+        return []  # check reports the broken file below
+
+
 def _guard[T](fn: Callable[[], T]) -> T:
     try:
         return fn()
@@ -144,6 +151,14 @@ def check(
                 if e.status_code
                 else "key check failed: unexpected output from vastai show instances",
             )
+
+    if any(isinstance(st, Stage) and st.vm for st in _stages_or_none(ctx)):
+        store = Store(Settings().home)
+        try:
+            watchdog.read_key(store.watchdog_key_path)
+            line(True, f"watchdog key for VM stages: {store.watchdog_key_path} (mode 600)")
+        except VastgpuError as e:
+            line(False, f"watchdog key for VM stages: {e}")
 
     for tool, why in (("ssh", "push, run and pull: tar streams over it"),):
         found = shutil.which(tool)

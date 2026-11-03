@@ -69,3 +69,18 @@ def test_missing_tools_fail(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None
     assert result.exit_code == 1
     assert "FAIL  vastai is not on PATH" in result.output
     assert "FAIL  ssh not on PATH" in result.output
+
+
+@pytest.mark.integration
+def test_check_reports_the_watchdog_key_for_vm_stages(fake: Fake) -> None:
+    from tests.conftest import WATCHDOG_KEY
+    from tests.test_vm import VM_TOML
+
+    assert "watchdog key" not in fake.invoke("check").output  # no VM stage here
+    fake.write_toml(VM_TOML)
+    missing = fake.invoke("check")
+    assert "FAIL  watchdog key for VM stages: a VM stage's watchdog needs" in missing.output
+    fake.watchdog_key()
+    present = fake.invoke("check")
+    assert "ok    watchdog key for VM stages:" in present.output
+    assert WATCHDOG_KEY not in present.output

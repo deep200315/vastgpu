@@ -175,6 +175,8 @@ def plan_up(
         )
     if cheapest == (offer_id is not None):
         raise VastgpuError("give exactly one of --offer and --cheapest")
+    if stage.vm:  # before renting anything: its watchdog cannot arm without the key
+        watchdog.read_key(ctx.store.watchdog_key_path)
     existing = ctx.store.read_state(label)
     if existing is not None:
         raise VastgpuError(
@@ -220,7 +222,7 @@ def create(ctx: Ctx, plan: Plan, pair: str | None = None) -> tuple[InstanceState
     stage, label = plan.stage, plan.label
     ctx.store.ensure()
     onstart = ctx.store.tmp_dir / f"onstart-{label}.sh"
-    onstart.write_text(watchdog.render(label, plan.hours))
+    onstart.write_text(watchdog.render(label, plan.hours, vm=bool(stage.vm)))
     for n, candidate in enumerate(plan.candidates, start=1):
         chosen_id = candidate[0]
         say(f"creating instance from offer {chosen_id} ({stage.image}, {stage.disk_gb} GB disk)")
@@ -392,19 +394,30 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
     probe = watchdog.armed_probe(state.max_hours)
     deadline = ctx.clock.monotonic() + arm_timeout
     last = "no answer yet"
+    delivered = not state.vm
     while True:
+        if not delivered:
+            try:
+                _deliver_credentials(ctx, state)
+                delivered = True
+                say("VM: handed the watchdog its instance id and the destroy-only key over ssh")
+            except VastgpuError as e:
+                last = f"could not hand the VM its watchdog credentials yet: {e}"
         try:
-            code, out, err = remote.ssh_capture(ctx.ssh(state, probe), timeout=60)
+            code, out, err = (
+                remote.ssh_capture(ctx.ssh(state, probe), timeout=60) if delivered else (1, "", "")
+            )
             answer = out.strip()
             if code == 0 and answer == watchdog.ARMED:
                 break
             if code == 0 and answer == watchdog.NOT_ARMED:
                 raise ArmError("the watchdog gave up and logged NOT ARMED")
-            last = (
-                "ssh ran; the watchdog has not armed yet"
-                if code == 0
-                else f"ssh exited {code}: {err.strip()[-200:] or 'no message'}"
-            )
+            if delivered:
+                last = (
+                    "ssh ran; the watchdog has not armed yet"
+                    if code == 0
+                    else f"ssh exited {code}: {err.strip()[-200:] or 'no message'}"
+                )
         except VastaiError as e:
             last = str(e)
         if ctx.clock.monotonic() > deadline:
@@ -416,6 +429,16 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
         f"{state.max_hours:g} h. Next: push, run, pull, down."
     )
     return state
+
+
+def _deliver_credentials(ctx: Ctx, state: InstanceState) -> None:
+    """A VM's watchdog gets its instance id and the owner's destroy-only key over ssh, as vast.ai
+    sets neither in a VM. The key goes on ssh's stdin, never a command line, and is not kept."""
+    key = watchdog.read_key(ctx.store.watchdog_key_path)
+    base = ctx.ssh(state, "true")
+    cred = watchdog.CRED_DIR
+    remote.ssh_write(base, str(state.instance_id).encode(), f"{cred}/{watchdog.ID_FILE}")
+    remote.ssh_write(base, key, f"{cred}/{watchdog.KEY_FILE}")
 
 
 def _record_deadline(ctx: Ctx, state: InstanceState) -> InstanceState:

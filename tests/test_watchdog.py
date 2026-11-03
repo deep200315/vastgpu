@@ -2,6 +2,7 @@
 curl (the destroy request), apt-get (installing curl when the image lacks it) and sleep. No
 test reaches vast.ai: the PATH holds only these fakes and `date`."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from vastgpu.core import watchdog
+from vastgpu.core.vastai import VastgpuError
 
 KEY = "synthetic-key-123"  # pragma: allowlist secret (a test value)
 URL = "https://console.vast.ai/api/v0/instances/7835610/"
@@ -171,3 +173,94 @@ def test_probe_answers_one_word_for_each_state(tmp_path: Path) -> None:
         "2026-11-03T14:53:00Z vastgpu-watchdog armed instance=1 deadline_utc=x sleep_seconds=5400\n"
     )
     assert answer() == "armed"
+
+
+def vm_body(cred_dir: Path) -> str:
+    script = watchdog.render("e-runner", 1.5, vm=True, cred_dir=str(cred_dir))
+    return script.split("<<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+
+
+def run_vm(tmp_path: Path, bin_dir: Path, cred_dir: Path) -> subprocess.CompletedProcess[str]:
+    """As in a VM: no CONTAINER_ID or CONTAINER_API_KEY in the environment."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    return subprocess.run(
+        [bash, "-c", vm_body(cred_dir)],
+        env={"PATH": str(bin_dir), "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.unit
+def test_vm_watchdog_contents() -> None:
+    script = watchdog.render("e-runner", 4, vm=True)
+    assert len(script) <= watchdog.ONSTART_LIMIT
+    assert "C=/root/.vastgpu-watchdog" in script
+    assert "CONTAINER_ID or CONTAINER_API_KEY is not set" not in script
+    assert 'CONTAINER_API_KEY="$(< "$C/api_key")"' in script  # a bash builtin, no cat
+    assert "echo $CONTAINER_API_KEY" not in script
+
+
+@pytest.mark.integration
+def test_a_vm_watchdog_arms_with_the_id_and_key_vastgpu_wrote(tmp_path: Path) -> None:
+    cred = tmp_path / "cred"
+    cred.mkdir()
+    (cred / "instance_id").write_text("7835610")
+    (cred / "api_key").write_text(KEY)
+    bin_dir = tools(tmp_path)
+    proc = run_vm(tmp_path, bin_dir, cred)
+    assert "VM: waiting for vastgpu to write the instance id and key" in proc.stdout
+    assert "vastgpu-watchdog armed instance=7835610" in proc.stdout
+    check, destroy = (bin_dir / "curl.log").read_text().splitlines()
+    assert check.endswith(f"-H Authorization: Bearer {KEY} {URL}")
+    assert destroy.endswith(f"-d {{}} {URL}")
+    assert KEY not in proc.stdout + proc.stderr
+
+
+@pytest.mark.integration
+def test_a_vm_watchdog_without_its_id_and_key_says_not_armed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watchdog, "CRED_WAIT_S", 15)  # three 5 s polls
+    bin_dir = tools(tmp_path)
+    proc = run_vm(tmp_path, bin_dir, tmp_path / "nothing-here")
+    assert proc.returncode == 1
+    assert "NOT ARMED: no instance id and key from vastgpu after 15 s" in proc.stdout
+    assert (tmp_path / "slept.log").read_text() == "5\n5\n5\n"
+    assert not (bin_dir / "curl.log").exists()
+
+
+@pytest.mark.unit
+def test_the_watchdog_key_file_is_checked_but_never_echoed(tmp_path: Path) -> None:
+    path = tmp_path / "watchdog_api_key"
+    with pytest.raises(VastgpuError) as missing:
+        watchdog.read_key(path)
+    for text in (
+        "vastai create api-key --name vastgpu-watchdog --permission_file",
+        watchdog.WATCHDOG_KEY_PERMISSIONS,
+        f"> {path})",
+        f"chmod 600 {path}",
+    ):
+        assert text in str(missing.value)
+    path.write_text(KEY + "\n")
+    path.chmod(0o644)
+    with pytest.raises(VastgpuError, match=r"readable by others \(mode 644\): chmod 600"):
+        watchdog.read_key(path)
+    path.chmod(0o600)
+    assert watchdog.read_key(path) == KEY.encode()
+    for bad in ("", "\n", f"{KEY}\n{KEY}\n", f"api-key created {KEY}"):
+        path.write_text(bad)
+        with pytest.raises(VastgpuError, match="must hold the key alone") as err:
+            watchdog.read_key(path)
+        assert KEY not in str(err.value)
+
+
+@pytest.mark.unit
+def test_the_permissions_allow_only_destroy() -> None:
+    perms = json.loads(watchdog.WATCHDOG_KEY_PERMISSIONS)
+    assert perms == {
+        "api": {"instance_write": {"api.instance.destroy": {"constraints": {"id": {"gte": 1}}}}}
+    }

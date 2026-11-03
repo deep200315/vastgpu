@@ -13,7 +13,7 @@ A paired stage rents two vast.ai instances as one: a model box that serves on it
 and a runner that reaches it through an ssh tunnel, so several cheap GPUs can stand in for one
 expensive one. See "Paired stages" below.
 
-Version 0.8.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.9.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
@@ -21,7 +21,9 @@ the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not sho
 arms the watchdog with curl instead of a pip-installed CLI, fails fast on NOT ARMED, and saves
 diagnostics before destroying an instance that did not arm, 0.8.0 adds paired stages, gives
 every run its watchdog deadline as `VASTGPU_DEADLINE_UTC`, lets `vm = false` keep VM machines
-out, and leaves out the `cuda_vers` search terms below 12 that vast.ai answers with nothing).
+out, and leaves out the `cuda_vers` search terms below 12 that vast.ai answers with nothing,
+0.9.0 arms a VM's watchdog with the owner's destroy-only key, since a VM has no
+`CONTAINER_API_KEY`).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -201,6 +203,37 @@ docs.vast.ai virtual-machines page, read 2026-11-03).
   there as everywhere (`vastai copy` would refuse paths of a VM anyway: "copy between VM
   instances does not currently support subpaths", `cli/commands/storage.py:123-126`).
 - The state file and the ledger's `up` record carry `vm: true`.
+- **A VM's watchdog needs a key from the owner.** vast.ai sets neither `CONTAINER_ID` nor
+  `CONTAINER_API_KEY` in a VM: the first VM rental (2026-11-03, E's runner) logged "NOT ARMED:
+  CONTAINER_ID or CONTAINER_API_KEY is not set", and `up` destroyed both boxes ($0.15). An
+  onstart script cannot carry the id either, since it is fixed before create returns the id.
+  So a VM's watchdog waits for vastgpu to write two files to `/root/.vastgpu-watchdog/` (mode
+  600, over ssh's stdin, never on a command line): the instance id, and the owner's API key that
+  can only destroy instances, read from `$VASTGPU_HOME/watchdog_api_key`. Then it arms as a
+  container's does. vastgpu never creates, prints, logs or stores that key anywhere else, and a
+  VM stage refuses to rent without the file (mode 600, the key alone on one line). The owner
+  creates it once, in their own terminal:
+
+  ```bash
+  echo '{"api": {"instance_write": {"api.instance.destroy": {"constraints": {"id": {"gte": 1}}}}}}' > /tmp/vastgpu-watchdog-permissions.json
+  ```
+
+  ```bash
+  (umask 077; mkdir -p ~/.vastgpu; vastai create api-key --name vastgpu-watchdog --permission_file /tmp/vastgpu-watchdog-permissions.json | python3 -c 'import ast, sys; out = sys.stdin.read(); print(ast.literal_eval(out.split("api-key created ", 1)[1])["key"])' > ~/.vastgpu/watchdog_api_key)
+  ```
+
+  ```bash
+  chmod 600 ~/.vastgpu/watchdog_api_key && vastgpu --project <dir> check
+  ```
+
+  The permissions follow docs.vast.ai/cli/permissions ("Constrained Key for a Specific
+  Instance" lists `api.instance.destroy` inside `instance_write`; constraint operators `eq`,
+  `gte`, `lte`); `id >= 1` because a rental's id is unknown until it is created. The key can
+  destroy any of the account's instances and do nothing else: not create, read, stop or spend.
+  Stopping is left out, as the watchdog only destroys and no endpoint name for stop is
+  documented. `vastai create api-key` prints `api-key created {...}` with the key in it
+  (`cli/commands/keys.py:32-39`), so the second command sends that straight into the file.
+  `vastai show api-keys` lists the key by name, and `vastai delete api-key <id>` revokes it.
 - `vm = false` is the opposite, and explicit: the search adds `vms_enabled=false` and `up`
   refuses an offer whose `vms_enabled` is true, so a container stage never lands on a machine
   set up for VMs. Leave `vm` out to accept both kinds (as before 0.8.0). The real search honours
@@ -360,6 +393,8 @@ On each side of a paired stage, also:
 - `instances/<label>.json`: the current instance for a project+stage.
 - `logs/<label>-<instance>-<time>.log`: `run` output.
 - `known_hosts/<instance>`: one ssh known_hosts file per instance (vast.ai reuses host:port pairs).
+- `watchdog_api_key`: the owner's destroy-only key for VM watchdogs (mode 600; see "VM
+  stages"). vastgpu only reads it, to hand it to a VM over ssh.
 
 Other settings (`.env.example`): `VASTGPU_POLL_SECONDS` (10), `VASTGPU_BOOT_TIMEOUT_S` (1200),
 `VASTGPU_ARM_TIMEOUT_S` (900), `VASTGPU_DESTROY_TIMEOUT_S` (180).
@@ -431,12 +466,15 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
   untested. Its apt-get time counts against `VASTGPU_ARM_TIMEOUT_S`.
 - Whether a destroyed instance shows as `{"instances": null}`, a 404, or `cur_state: "unloaded"`:
   all three are treated as gone; which one vast.ai returns has not been observed.
-- **VMs.** Whether the onstart script runs in a VM, and whether `CONTAINER_ID` and
-  `CONTAINER_API_KEY` are set there, is not stated (the VM page says only that environment
-  variables are written to `/etc/environment`). If the watchdog cannot arm, `up` destroys the VM
-  after `VASTGPU_VM_ARM_TIMEOUT_S`. Nor is it stated that `vastai ssh-url` works for VMs, or that
-  creating from a kvm image with the CLI (which has no VM flag; the API has a `vm` field) makes a
-  VM. The first real VM rental is the test of all of this.
+- **VMs.** The first VM rental (2026-11-03) confirmed that onstart runs in a VM, that
+  `vastai ssh-url` and ssh work for a VM (the diagnostics came back), and that creating from a
+  kvm image with the CLI makes a VM (its root disk is `/dev/vda`); and that a VM has no
+  `CONTAINER_ID` or `CONTAINER_API_KEY`, hence the watchdog key. Not yet seen: that vast.ai
+  accepts the destroy-only permissions above (with `"id": {"gte": 1}`; the docs show `eq`
+  for destroy), and that such a key's DELETE destroys a VM. vast.ai answers the first when the
+  owner creates the key (an invalid permission is refused then). The second shows only if the
+  watchdog ever reaches its deadline: its log records the HTTP code of every DELETE it sends.
+  Until then, vastgpu's own `down` (with the owner's login) is what destroys a VM.
 - **Paired stages.** Not stated by vast.ai, so the first paired rental is the test: that a
   key appended to a box's `authorized_keys` is accepted through the `ssh-url` host and port
   (vast.ai's ssh proxy, or the direct port) from another instance, that the box's sshd allows
@@ -460,8 +498,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 88 unit,
-  92 integration, 5 e2e, 4 live, 28 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 91 unit,
+  99 integration, 5 e2e, 4 live, 28 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

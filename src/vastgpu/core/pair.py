@@ -41,7 +41,6 @@ from vastgpu.core.rental import (
     final_down,
     guarded_signals,
     last_down,
-    ledger_line,
     plan_up,
     pull_after_run,
     push,
@@ -293,10 +292,8 @@ def run_all(
             hold()
             for side in (s.runner, s.model):
                 code = final_down(ctx, side.name, ctx.label(side.name), code)
+    # Each side's ledger line was printed as it went down; the pair's total closes the run.
     records = [last_down(ctx, ctx.label(side.name), began) for side in (s.model, s.runner)]
-    for record in records:
-        if record is not None:
-            say(ledger_line(record))
     say(f"pair {label}: ${sum(r.cost for r in records if r is not None):.2f} in all")
     return code
 

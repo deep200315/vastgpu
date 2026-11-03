@@ -113,6 +113,9 @@ DEFAULT_SCENARIO: dict[str, Any] = {
 }
 
 INSTANCE_ID = 7835610
+# The owner's destroy-only key for VM watchdogs, as a canary: it must reach the VM's ssh stdin
+# and nowhere else.
+WATCHDOG_KEY = "synthetic-watchdog-key-7f3a9c"  # pragma: allowlist secret (a test value)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -192,6 +195,13 @@ class Fake:
 
     def state_file(self, label: str = "p2-kernels") -> Path:
         return self.home / "instances" / f"{label}.json"
+
+    def watchdog_key(self, text: str = WATCHDOG_KEY + "\n", mode: int = 0o600) -> Path:
+        path = self.home / "watchdog_api_key"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(mode)
+        return path
 
 
 @pytest.fixture

@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import INSTANCE_ID, PROJECT_TOML, Fake
+from tests.conftest import INSTANCE_ID, PROJECT_TOML, WATCHDOG_KEY, Fake
 from tests.test_run_all import _running
 from vastgpu.core.pair import pair_env, tunnel_commands
 from vastgpu.core.project import get_stage
@@ -91,6 +91,7 @@ RUN_ALL = (
 def pair(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> Fake:
     fake.write_toml(PAIR_TOML)
     fake.scenario(**SCENARIO)
+    fake.watchdog_key()  # the runner is a VM
     monkeypatch.setenv("FAKE_SSH_FILES", str(fake.root / "remote-files"))
     return fake
 
@@ -239,7 +240,12 @@ def test_happy_path(pair: Fake) -> None:
     assert set(model_files) == {"authorized_keys"}
     assert model_files["authorized_keys"].startswith(b"ssh-ed25519 ")
     assert b"vastgpu-pair p2-tbench" in model_files["authorized_keys"]
-    assert set(runner_files) == {"id_ed25519", "known_hosts"}
+    # The runner is a VM: it also got its watchdog's instance id and destroy-only key.
+    assert set(runner_files) == {"id_ed25519", "known_hosts", "instance_id", "api_key"}
+    assert (runner_files["instance_id"], runner_files["api_key"]) == (
+        str(RUNNER).encode(),
+        WATCHDOG_KEY.encode(),
+    )
     assert runner_files["id_ed25519"].startswith(KEY_HEADER)
     assert runner_files["known_hosts"] == (pair.home / "known_hosts" / str(MODEL)).read_bytes()
     assert runner_files["known_hosts"].startswith(b"[ssh2281.vast.ai]:10882 ssh-ed25519")
@@ -300,7 +306,8 @@ def test_one_side_fails_to_arm_and_both_are_destroyed(pair: Fake, side: int) -> 
     assert "the watchdog gave up and logged NOT ARMED" in result.output
     assert sorted(destroyed(pair)) == [MODEL, RUNNER]
     assert runs(pair) == []
-    assert files(pair, MODEL) == files(pair, RUNNER) == {}  # no key went anywhere
+    assert files(pair, MODEL) == {}  # no pair key went anywhere
+    assert "id_ed25519" not in files(pair, RUNNER)
     failed = list((pair.home / "logs").glob(f"*-{side}-up-failed-*.log"))
     assert len(failed) == 1  # diagnostics from the side that failed
     assert [r["kind"] for r in pair.ledger_lines()].count("down") == 2
@@ -336,7 +343,7 @@ def test_a_key_that_cannot_be_authorised_destroys_both(pair: Fake) -> None:
     assert result.exit_code == 1
     assert "authorising the pair key on the model box failed: ssh exited 1" in result.output
     assert runs(pair) == []
-    assert files(pair, RUNNER) == {}
+    assert set(files(pair, RUNNER)) == {"instance_id", "api_key"}  # the watchdog's, not the pair's
     assert sorted(destroyed(pair)) == [MODEL, RUNNER]
     assert list((pair.home / "tmp").glob("pair-*")) == []
 

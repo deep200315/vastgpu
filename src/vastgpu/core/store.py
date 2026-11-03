@@ -32,6 +32,8 @@ class Store:
         self.tmp_dir = self.home / "tmp"
         self.known_hosts_dir = self.home / "known_hosts"
         self.kaggle_dir = self.home / "kaggle"
+        # The owner's destroy-only key for VM watchdogs (watchdog.read_key); never written here.
+        self.watchdog_key_path = self.home / "watchdog_api_key"
 
     def ensure(self) -> None:
         dirs = (self.instances_dir, self.logs_dir, self.tmp_dir, self.known_hosts_dir)

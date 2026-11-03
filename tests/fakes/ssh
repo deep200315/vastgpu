@@ -4,8 +4,9 @@
 It knows which instance a call is for from its UserKnownHostsFile (known_hosts/<instance id>),
 and, like accept-new, writes a synthetic host key there on first contact. Per-instance answers
 come from the fake vastai's scenario ($FAKE_VASTAI_SCENARIO), keyed by instance id:
-armed_by_id, deadline_by_id, exit_by_id, remote_files_by_id; tunnel_fails and authorize_fails
-are flags.
+armed_by_id, deadline_by_id, exit_by_id, remote_files_by_id; tunnel_fails, authorize_fails and
+vm_needs_credentials (the watchdog arms only once instance_id and api_key were written) are
+flags.
 
 - a tunnel (`ssh -f -N ... -L ...`, run on the runner) exits 0, or 255 with "Permission denied"
   when tunnel_fails; closing it (`-O exit`) exits 0
@@ -76,6 +77,10 @@ if known_hosts and option("StrictHostKeyChecking") == "accept-new":
 
 if "vastgpu-watchdog armed" in command:
     armed = by_id("armed_by_id", os.environ.get("FAKE_SSH_ARMED", "0"))
+    if scenario.get("vm_needs_credentials"):  # a VM's watchdog waits for its id and key
+        got = Path(os.environ.get("FAKE_SSH_FILES", "/nonexistent")) / instance
+        if not ((got / "instance_id").is_file() and (got / "api_key").is_file()):
+            armed = "1"
     print({"0": "armed", "1": "waiting", "not": "not-armed"}[armed])
     sys.exit(0)
 if "deadline_utc=" in command:
