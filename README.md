@@ -9,13 +9,18 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.7.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+A paired stage rents two vast.ai instances as one: a model box that serves on its own loopback
+and a runner that reaches it through an ssh tunnel, so several cheap GPUs can stand in for one
+expensive one. See "Paired stages" below.
+
+Version 0.8.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
 `--cheapest`, 0.6.0 pushes and pulls by streaming tar over ssh instead of `vastai copy`, 0.7.0
 arms the watchdog with curl instead of a pip-installed CLI, fails fast on NOT ARMED, and saves
-diagnostics before destroying an instance that did not arm).
+diagnostics before destroying an instance that did not arm, 0.8.0 adds paired stages and gives
+every run its watchdog deadline as `VASTGPU_DEADLINE_UTC`).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -53,13 +58,14 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 | Command | What it does |
 | --- | --- |
 | `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` exists; `gpu/vastai.toml` validates. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
-| `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, VM (vms_enabled), location. |
+| `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, VM (vms_enabled), location. For a paired stage, each side's list. |
 | `up --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | Rents one instance: the offer given, or with `--cheapest` the cheapest offer that fits the stage and `--max-dph` right now. Details below. |
 | `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar HEAD` streamed into `ssh ... 'mkdir -p <remote_dir> && tar -xf - -C <remote_dir>'`. The instance needs only `tar`. A failure prints ssh's exit code and stderr. Records the SHAs in the state file. |
 | `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
 | `pull --stage S` | For each results path, `ssh ... 'cd <remote_dir> && tar -cf - -- <path>'` into a temp file, unpacked into the project with Python's `tarfile` (the `data` filter: no absolute paths, nothing outside the project). A missing path is a warning with ssh's exit code and tar's message. |
-| `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. |
+| `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. For a paired stage, both sides that are recorded, each even if the other fails. |
 | `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Prints the ledger line at the end. |
+| `run-all --stage P --cheapest --model-max-dph X --runner-max-dph Y --max-cost Z [--max-hours H] --yes` | A paired stage: both sides rented, model then runner run, both pulled, both destroyed on every exit path. See "Paired stages". |
 | `ledger [--json]` | Every rental: start, end, label, instance, offer, real $/h, hours, cost, and the total. Open rentals (an `up` with no `down`) are flagged with `!!! OPEN RENTAL` and the exact `down` command. |
 
 ### What `up` does, in order
@@ -268,6 +274,46 @@ writable; uploads pass `-t` so Kaggle keeps tabular files as they are. Still not
 Kaggle mounts the dataset (hence the search), the temp dir's size (a project with torch needs
 several GB), and whether a session's quota counts queue time. The Kaggle image runs Python 3.13.
 
+### Paired stages (`pair = { model = ..., runner = ... }`)
+
+Two vast.ai stages rented as one. Each side is an ordinary stage in the same file, with its own
+`gpu_names`, `extra_query` filters, image, `vm` flag, `setup`, `run`, `results` and `max_hours`
+(and can still be rented on its own). The paired stage only names them:
+
+```toml
+[[stage]]
+name = "tbench"
+description = "vLLM on two RTX 4090s, Terminal-Bench in a VM"
+pair = { model = "tbench-model", runner = "tbench-runner", port = 8000 }
+```
+
+`run-all --stage tbench --cheapest --model-max-dph X --runner-max-dph Y --max-cost Z --yes`:
+
+1. Searches both sides and picks each one's cheapest fitting offer under its own max-dph. It
+   prints both ceilings (max-dph x max-hours) and refuses, before renting anything, when they
+   add up to more than `--max-cost`.
+2. Creates both, then waits for each to run and arm its own watchdog, so they boot together. If
+   either fails (vast.ai refuses the create, a dead status, a watchdog that does not arm), both
+   are destroyed at once, with diagnostics from the side that failed.
+3. Pushes the code to both, then makes a throwaway ed25519 keypair in a private temp folder
+   (`$VASTGPU_HOME/tmp/pair-*`; never the owner's key). Its public half is appended to the
+   model box's `~/.ssh/authorized_keys`. Its private half, and the model box's host key as this
+   Mac's ssh recorded it, go to the runner's `~/.vastgpu-pair/` (mode 600, over ssh's stdin,
+   never on a command line). The local folder is deleted as soon as both have their half.
+4. Runs the model side's `setup` and `run`. Its `run` must start the server in the background,
+   bound to 127.0.0.1, and exit 0 once it serves; any other exit stops the pair there.
+5. Runs the runner side's `setup`, then opens the tunnel on the runner: `ssh -f -N -M -L
+   127.0.0.1:<port>:127.0.0.1:<port>` to the model box, with the throwaway key,
+   `StrictHostKeyChecking=yes` against the recorded host key, `ExitOnForwardFailure` and
+   keepalives (it installs `openssh-client` if the image has no `ssh`). The runner's `run` then
+   talks to its own 127.0.0.1:<port>; the model's port is never public. The tunnel is closed
+   when the run ends, and the run's exit code is kept.
+6. Pulls the runner's results, then the model's (also after a failed run), so each side's
+   `results` must be different paths. Destroys both on every exit path (SIGINT/SIGTERM
+   included), and prints both ledger lines and the pair's total.
+
+Both sides' `up` records in the ledger (and their state files) carry `pair: "<project>-<pair>"`.
+
 ## Environment on the instance (`run`)
 
 The stage `env` (templates filled) plus, with these exact names:
@@ -284,6 +330,18 @@ The stage `env` (templates filled) plus, with these exact names:
 | `VASTGPU_IMAGE` | the stage `image` exactly as passed to `create instance` (a digest ref pins what ran) |
 | `VASTGPU_GPU_NAME` | the rented offer's `gpu_name`, e.g. `H100 SXM` |
 | `VASTGPU_NUM_GPUS` | the rented offer's `num_gpus` |
+| `VASTGPU_DEADLINE_UTC` | when this instance's watchdog destroys it (`YYYY-MM-DDTHH:MM:SSZ`), read from its log once it armed; empty if that failed |
+
+On each side of a paired stage, also:
+
+| Variable | Value |
+| --- | --- |
+| `VASTGPU_PAIR` | `<project>-<pair stage>` |
+| `VASTGPU_PAIR_ROLE` | `model` or `runner` |
+| `VASTGPU_PAIR_PORT` | the tunnelled port |
+| `VASTGPU_PAIR_DPH` | both sides' real $/h added up |
+| `VASTGPU_PAIR_DEADLINE_UTC` | the earlier of the two watchdog deadlines (empty if either is unknown) |
+| `VASTGPU_PEER_INSTANCE_ID`, `VASTGPU_PEER_LABEL`, `VASTGPU_PEER_DPH`, `VASTGPU_PEER_GPU_NAME`, `VASTGPU_PEER_DEADLINE_UTC` | the other side's |
 
 ## Files
 
@@ -356,25 +414,31 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
   after `VASTGPU_VM_ARM_TIMEOUT_S`. Nor is it stated that `vastai ssh-url` works for VMs, or that
   creating from a kvm image with the CLI (which has no VM flag; the API has a `vm` field) makes a
   VM. The first real VM rental is the test of all of this.
+- **Paired stages.** Not stated by vast.ai, so the first paired rental is the test: that a
+  key appended to a box's `authorized_keys` is accepted through the `ssh-url` host and port
+  (vast.ai's ssh proxy, or the direct port) from another instance, that the box's sshd allows
+  TCP forwarding, and that one instance can reach another's ssh port at all. Each failure stops
+  the pair with ssh's message and destroys both.
 - No command has been run against real vast.ai.
 
 ## Tests
 
 `make check` runs the format check, lint, mypy over `src` and `tests`, the tests with branch
-coverage of `src/vastgpu/core` (floor 80%, now 88%) and a detect-secrets scan of every tracked
+coverage of `src/vastgpu/core` (floor 80%, now 89%) and a detect-secrets scan of every tracked
 file. It passes from a fresh clone in a clean shell and never touches the network.
 
 - **Fakes.** A fake `vastai` (`tests/fakes/vastai`) placed first on PATH replays the fixtures
-  in `tests/fixtures/` and logs its argv, so tests assert the exact commands. A fake `ssh` does
-  the same, can run the remote command locally (optionally on a PATH with only `tar` and
+  in `tests/fixtures/` and logs its argv, so tests assert the exact commands; it can hold
+  several instances at once, as a paired stage rents. A fake `ssh` does the same, tells
+  instances apart by their known_hosts file, keeps what a pair writes to each box, can run the remote command locally (optionally on a PATH with only `tar` and
   `mkdir`, to show nothing needs rsync), and streams tar for push and pull. A fake
   `kaggle` answers in the 2.2.5 CLI's shapes, keeps what was uploaded, and can run the
   generated kernel script on the uploaded archives, so that script is tested end to end. No
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 83 unit,
-  82 integration, 4 e2e, 3 live, 27 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 86 unit,
+  92 integration, 5 e2e, 3 live, 27 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

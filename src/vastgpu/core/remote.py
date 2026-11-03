@@ -86,6 +86,30 @@ def ssh_pull(
     return None
 
 
+def ssh_write(argv: list[str], data: bytes, remote_path: str, timeout: float = 120) -> None:
+    """Write data to remote_path over ssh's stdin, readable by its owner only (umask 077), so
+    a secret never appears on a command line. remote_path may start with $HOME/."""
+    path = remote_path.removeprefix("$HOME/")
+    target = f'"$HOME"/{shlex.quote(path)}' if path != remote_path else shlex.quote(path)
+    parent = f'"$(dirname {target})"'
+    command = [*argv[:-1], f"umask 077 && mkdir -p {parent} && cat > {target}"]
+    try:
+        proc = subprocess.run(
+            command, input=data, capture_output=True, timeout=timeout, check=False,
+            start_new_session=True,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        raise VastgpuError(f"writing {remote_path} timed out after {timeout:.0f}s") from None
+    except FileNotFoundError:
+        raise VastgpuError("ssh is not on PATH") from None
+    if proc.returncode != 0:
+        err = proc.stderr.decode(errors="replace")
+        raise VastgpuError(
+            f"writing {remote_path} on the instance failed: ssh exited {proc.returncode}"
+            + (f": {_tail(err)}" if err.strip() else "")
+        )
+
+
 def ssh_capture(argv: list[str], timeout: float = 120) -> tuple[int, str, str]:
     """Run ssh; return its exit code, stdout and stderr (255 and a note on a timeout)."""
     try:

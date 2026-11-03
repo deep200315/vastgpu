@@ -1,0 +1,6 @@
+{"_synthetic": "hand-written for tests from docs.vast.ai shapes; not real vast.ai data",
+ "id": 7835611, "actual_status": "running", "intended_status": "running", "cur_state": "running",
+ "dph_total": 0.9, "dph_base": 0.8, "label": "p2-runner", "machine_id": 6202,
+ "ssh_host": "ssh5.vast.ai", "ssh_port": 20001, "public_ipaddr": "198.51.100.7",
+ "image_uuid": "docker.io/vastai/kvm:ubuntu_terminal", "start_date": 1793700010.5,
+ "extra_env": {}, "gpu_name": "RTX 6000Ada", "num_gpus": 1}

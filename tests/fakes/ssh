@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
 """Fake `ssh` for tests. Appends argv to $FAKE_SSH_LOG; the last argument is the remote command.
 
+It knows which instance a call is for from its UserKnownHostsFile (known_hosts/<instance id>),
+and, like accept-new, writes a synthetic host key there on first contact. Per-instance answers
+come from the fake vastai's scenario ($FAKE_VASTAI_SCENARIO), keyed by instance id:
+armed_by_id, deadline_by_id, exit_by_id, remote_files_by_id; tunnel_fails and authorize_fails
+are flags.
+
+- a tunnel (`ssh -f -N ... -L ...`, run on the runner) exits 0, or 255 with "Permission denied"
+  when tunnel_fails; closing it (`-O exit`) exits 0
 - the watchdog probe prints armed, waiting or not-armed for $FAKE_SSH_ARMED 0 (default), 1 or
   "not" (the watchdog logged NOT ARMED)
+- the deadline probe prints deadline_utc=<deadline_by_id, else 2026-11-03T12:00:00Z>
 - the diagnostics command (`echo '== /var/log/vastgpu-watchdog.log ...`) prints a synthetic
   watchdog log, df and tool list
+- a file write (`umask 077 && ... cat > <path>`) and an authorized_keys append save what they
+  got under $FAKE_SSH_FILES/<instance id>/ when that is set
 - push (`... tar -xf - -C <dir>`): reads the tar on stdin, refuses one that is not a tar, and
   saves it under $FAKE_SSH_RECEIVED if set
 - pull (`cd <dir> && tar -cf - -- <path>`): writes a tar holding <path>/pulled.txt if <path>
-  is one of the vastai scenario's remote_files, else tar's error and exit 2
+  is one of the scenario's remote_files (or that instance's remote_files_by_id), else tar's
+  error and exit 2
 - anything else is the stage run:
   FAKE_SSH_HANG=1       write its pid to $FAKE_SSH_PIDFILE, print "remote: hanging", then wait
                         to be killed (for signal tests), 120 s at most so it can never linger
-  otherwise             print two lines and exit $FAKE_SSH_EXIT (default 0)
-FAKE_SSH_EXEC=1 runs every command except the watchdog probe locally with bash instead, stdin
-and all, with PATH=$FAKE_SSH_REMOTE_PATH when set (an image without rsync, say).
+  otherwise             print two lines and exit exit_by_id, else $FAKE_SSH_EXIT (default 0)
+FAKE_SSH_EXEC=1 runs every command except the probes locally with bash instead, stdin and all,
+with PATH=$FAKE_SSH_REMOTE_PATH when set (an image without rsync, say).
 """
 
 import io
@@ -31,9 +43,43 @@ argv = sys.argv[1:]
 with open(os.environ["FAKE_SSH_LOG"], "a") as log:
     log.write(json.dumps(argv) + "\n")
 command = argv[-1]
+scenario_path = os.environ.get("FAKE_VASTAI_SCENARIO")
+scenario = json.loads(Path(scenario_path).read_text()) if scenario_path else {}
+
+
+def option(name: str) -> str | None:
+    for i, arg in enumerate(argv[:-1]):
+        if arg == "-o" and argv[i + 1].startswith(f"{name}="):
+            return argv[i + 1].split("=", 1)[1]
+    return None
+
+
+def by_id(key: str, default):
+    return scenario.get(key, {}).get(instance, default)
+
+
+if "-N" in argv or "-O" in argv:  # the pair tunnel, opened or closed on the runner
+    if "-N" in argv and scenario.get("tunnel_fails"):
+        sys.stderr.write(f"{command}: Permission denied (publickey).\n")
+        sys.exit(255)
+    sys.exit(0)
+
+known_hosts = option("UserKnownHostsFile")
+instance = Path(known_hosts).name if known_hosts else ""
+if known_hosts and option("StrictHostKeyChecking") == "accept-new":
+    path = Path(known_hosts)
+    if not path.exists() or not path.read_text().strip():
+        host = next(a for a in argv if a.startswith("root@")).removeprefix("root@")
+        port = argv[argv.index("-p") + 1]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"[{host}]:{port} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5synthetic{instance}\n")
 
 if "vastgpu-watchdog armed" in command:
-    print({"0": "armed", "1": "waiting", "not": "not-armed"}[os.environ.get("FAKE_SSH_ARMED", "0")])
+    armed = by_id("armed_by_id", os.environ.get("FAKE_SSH_ARMED", "0"))
+    print({"0": "armed", "1": "waiting", "not": "not-armed"}[armed])
+    sys.exit(0)
+if "deadline_utc=" in command:
+    print("deadline_utc=" + by_id("deadline_by_id", "2026-11-03T12:00:00Z"))
     sys.exit(0)
 if "== /var/log/vastgpu-watchdog.log" in command:
     print("== /var/log/vastgpu-watchdog.log (last 200 lines)\n"
@@ -47,6 +93,26 @@ if os.environ.get("FAKE_SSH_EXEC") == "1":
     if os.environ.get("FAKE_SSH_REMOTE_PATH"):
         env["PATH"] = os.environ["FAKE_SSH_REMOTE_PATH"]
     sys.exit(subprocess.run(["/bin/bash", "-c", command], env=env, check=False).returncode)
+
+
+def save(name: str, data: bytes, append: bool = False) -> None:
+    if os.environ.get("FAKE_SSH_FILES"):
+        folder = Path(os.environ["FAKE_SSH_FILES"]) / instance
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / name).open("ab" if append else "wb") as f:
+            f.write(data)
+
+
+if "authorized_keys" in command:
+    if scenario.get("authorize_fails"):
+        sys.stderr.write("bash: /root/.ssh/authorized_keys: Read-only file system\n")
+        sys.exit(1)
+    key = next(t for t in shlex.split(command) if t.startswith("ssh-ed25519 "))
+    save("authorized_keys", key.encode() + b"\n", append=True)
+    sys.exit(0)
+if command.startswith("umask 077") and "cat > " in command:
+    save(command.rsplit("/", 1)[-1], sys.stdin.buffer.read())
+    sys.exit(0)
 if "tar -xf - -C" in command:
     data = sys.stdin.buffer.read()
     try:
@@ -61,8 +127,7 @@ if "tar -xf - -C" in command:
     sys.exit(0 if names else 2)
 if "tar -cf - --" in command:
     path = shlex.split(command)[-1]
-    scenario = json.loads(Path(os.environ["FAKE_VASTAI_SCENARIO"]).read_text())
-    if path not in scenario.get("remote_files", []):
+    if path not in by_id("remote_files_by_id", scenario.get("remote_files", [])):
         sys.stderr.write(f"tar: {path}: Cannot stat: No such file or directory\n"
                          "tar: Exiting with failure status due to previous errors\n")
         sys.exit(2)
@@ -83,4 +148,4 @@ if os.environ.get("FAKE_SSH_HANG"):
     sys.exit(0)
 print("remote: setup done")
 print("remote: run done")
-sys.exit(int(os.environ.get("FAKE_SSH_EXIT", "0")))
+sys.exit(int(by_id("exit_by_id", os.environ.get("FAKE_SSH_EXIT", "0"))))

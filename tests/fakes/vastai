@@ -8,11 +8,15 @@ JSON on stdout, HTTP errors as {"error": true, ...} on stderr with exit code 0.
 Scenario keys (all optional):
   search          fixture file for `search offers`
   create          fixture file for `create instance`
+  creates         fixture files for successive creates instead (a paired stage rents two)
   show            list of fixture files for `show instance`, served in order (last repeats)
-  show_after_destroy  fixture for `show instance` once destroy was called
+  show_by_id      {instance id: list of fixture files}, each served in order, per instance
+  show_after_destroy  fixture for `show instance` once destroy was called (on that instance)
   show_instances  fixture file for `show instances`
   stderr          {"<verb object>": fixture file}: print it on stderr instead of answering
   ssh_url         text for `ssh-url`
+  ssh_url_by_id   {instance id: text for `ssh-url`}
+  search_by_gpu   {gpu_name as in the query: fixture file}, before `search`
   remote_files    results paths that exist on the instance (the fake ssh serves them to pull)
   search_missing  offer ids every search leaves out
   search_sample_seed  each search keeps a pseudo-random half of the offers (seeded by this and
@@ -57,8 +61,12 @@ if command == "search offers":
     if re.search(r"(^|\s)id\s*(=|==|!=|<|>|<=|>=|\s+in\s)", args[2]):
         print("[]")
     else:
+        name = scenario["search"]
+        for gpu, fixture in scenario.get("search_by_gpu", {}).items():
+            if re.search(rf"(^|\s)gpu_name={re.escape(gpu)}(\s|$)", args[2]):
+                name = fixture
         try:
-            offers = json.loads((fixtures / scenario["search"]).read_text())
+            offers = json.loads((fixtures / name).read_text())
         except json.JSONDecodeError:
             offers = None  # the not-JSON fixture: printed as it is
         if isinstance(offers, list):
@@ -71,13 +79,30 @@ if command == "search offers":
                 offers = [o for o in offers if rng.random() < 0.5]
             print(json.dumps(offers))
         else:
-            emit(scenario["search"])
+            emit(name)
 elif command == "create instance" and int(args[2]) in scenario.get("create_rejects", []):
     emit("synthetic_error_offer_gone.json", sys.stderr)
 elif command == "create instance":
     onstart = args[args.index("--onstart") + 1]
     shutil.copy(onstart, state / "onstart.sh")
-    emit(scenario["create"])
+    label = args[args.index("--label") + 1]
+    shutil.copy(onstart, state / f"onstart-{label}.sh")
+    if "creates" in scenario:
+        counter = state / "create_count"
+        n = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(n + 1))
+        emit(scenario["creates"][n])
+    else:
+        emit(scenario["create"])
+elif command == "show instance" and args[2] in scenario.get("show_by_id", {}):
+    if (state / f"destroyed-{args[2]}").exists():
+        emit(scenario.get("show_after_destroy", "synthetic_instance_gone.json"))
+    else:
+        counter = state / f"show_count-{args[2]}"
+        n = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(n + 1))
+        files = scenario["show_by_id"][args[2]]
+        emit(files[min(n, len(files) - 1)])
 elif command == "show instance":
     if (state / "destroyed").exists():
         emit(scenario.get("show_after_destroy", "synthetic_instance_gone.json"))
@@ -89,11 +114,13 @@ elif command == "show instance":
         emit(files[min(n, len(files) - 1)])
 elif command == "destroy instance":
     (state / "destroyed").write_text(args[2])
+    (state / f"destroyed-{args[2]}").write_text(args[2])
     # vastai 1.10.0 prints nothing here with --raw (instances.py:248).
 elif command == "show instances":
     emit(scenario["show_instances"])
 elif args[0] == "ssh-url":
-    print(scenario.get("ssh_url", "ssh://root@127.0.0.1:2222"))
+    default = scenario.get("ssh_url", "ssh://root@127.0.0.1:2222")
+    print(scenario.get("ssh_url_by_id", {}).get(args[1], default))
 else:
     sys.stderr.write(json.dumps({"error": True, "status_code": 0, "msg": f"fake: {command}"}))
     sys.exit(0)

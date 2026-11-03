@@ -25,7 +25,10 @@ class InstanceState(BaseModel):
     gpu_name: str | None = None  # the offer's gpu_name, e.g. "H100 SXM"
     num_gpus: int | None = None
     vm: bool = False  # a KVM virtual machine (stage vm = true), not a container
+    pair: str | None = None  # the paired stage's label when rented as one side of a pair
     dph: float | None = None  # real dph_total, once read back from the instance
+    # When the watchdog destroys the instance, read from its log once it armed.
+    deadline_utc: AwareDatetime | None = None
     git_commit: str | None = None  # set by push
     extra_commits: dict[str, str] = Field(default_factory=dict)  # repo dir name -> sha
 
@@ -48,6 +51,7 @@ class UpRecord(BaseModel):
     gpu_name: str | None = None
     num_gpus: int | None = None
     vm: bool = False
+    pair: str | None = None  # the paired stage's label when rented as one side of a pair
 
 
 class DownRecord(BaseModel):
@@ -147,6 +151,7 @@ class Rental(BaseModel):
     hours: float  # so far, for an open rental
     cost: float  # so far, for an open rental
     open: bool
+    pair: str | None = None
 
 
 class LedgerSummary(BaseModel):

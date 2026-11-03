@@ -9,13 +9,13 @@ from typing import Annotated, NoReturn
 import typer
 
 from vastgpu.config import Settings
-from vastgpu.core import kaggle, kaggle_run, rental, vastai
+from vastgpu.core import kaggle, kaggle_run, pair, rental, vastai
 from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.project import CONFIG_PATH, get_any_stage, load_project
 from vastgpu.core.rental import Ctx
 from vastgpu.core.store import Store, summarize
 from vastgpu.core.vastai import VastaiError, VastgpuError
-from vastgpu.schemas.project import KaggleStage
+from vastgpu.schemas.project import KaggleStage, PairStage
 
 # The one clock every command uses; tests replace it with a fake one.
 CLOCK: Clock = SystemClock()
@@ -179,8 +179,18 @@ def offers(
     stage: StageOpt,
     limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 10,
 ) -> None:
-    """Search offers that fit a stage, cheapest first."""
+    """Search offers that fit a stage, cheapest first (each side's, for a paired stage)."""
     c = _ctx(ctx)
+    if _is_pair(c, stage):
+        s = _guard(lambda: pair.sides(c, stage))
+        for role, side in (("model", s.model), ("runner", s.runner)):
+            typer.echo(f"== {role} side: stage {side.name}")
+            _print_offers(c, side.name, limit)
+        return
+    _print_offers(c, stage, limit)
+
+
+def _print_offers(c: Ctx, stage: str, limit: int) -> None:
     found = _guard(lambda: rental.find_offers(c, stage, limit))
     if not found:
         typer.echo("no offers match this stage right now")
@@ -255,9 +265,26 @@ def pull(ctx: typer.Context, stage: StageOpt) -> None:
 
 @app.command()
 def down(ctx: typer.Context, stage: StageOpt) -> None:
-    """Destroy the stage's instance and close its ledger entry."""
+    """Destroy the stage's instance and close its ledger entry (both, for a paired stage)."""
     c = _ctx(ctx)
-    _guard(lambda: rental.down(c, stage))
+    if _is_pair(c, stage):
+        _guard(lambda: pair.down(c, stage))
+    else:
+        _guard(lambda: rental.down(c, stage))
+
+
+PairDphOpt = Annotated[float | None, typer.Option(help="Paired stages: most $/hour for this side.")]
+MaxCostOpt = Annotated[
+    float | None,
+    typer.Option(
+        "--max-cost",
+        help="Paired stages: refuse if both sides' max-dph x max-hours add up to more.",
+    ),
+]
+
+
+def _is_pair(c: Ctx, stage: str) -> bool:
+    return isinstance(_guard(lambda: get_any_stage(c.config, stage)), PairStage)
 
 
 @app.command("run-all")
@@ -268,11 +295,33 @@ def run_all(
     cheapest: CheapestOpt = False,
     max_dph: VastMaxDphOpt = None,
     max_hours: MaxHoursOpt = None,
+    model_max_dph: PairDphOpt = None,
+    runner_max_dph: PairDphOpt = None,
+    max_cost: MaxCostOpt = None,
     yes: YesOpt = False,
 ) -> None:
     """vast.ai: up, push, run, pull, then down on every exit path (needs --max-dph, and --offer
-    or --cheapest). Kaggle: push, wait for the kernel, pull."""
+    or --cheapest). Paired: both sides, each the cheapest under its own max-dph, within
+    --max-cost. Kaggle: push, wait for the kernel, pull."""
     c = _ctx(ctx)
+    pair_opts = (model_max_dph, runner_max_dph, max_cost)
+    if _is_pair(c, stage):
+        if offer is not None or max_dph is not None:
+            fail("a paired stage takes --model-max-dph and --runner-max-dph, not --offer/--max-dph")
+        if not cheapest or None in pair_opts:
+            fail("a paired stage needs --cheapest, --model-max-dph, --runner-max-dph, --max-cost")
+        assert model_max_dph is not None
+        assert runner_max_dph is not None
+        assert max_cost is not None
+        raise typer.Exit(
+            _guard(
+                lambda: pair.run_all(
+                    c, stage, model_max_dph, runner_max_dph, max_cost, max_hours, yes
+                )
+            )
+        )
+    if any(o is not None for o in pair_opts):
+        fail("--model-max-dph, --runner-max-dph and --max-cost are for paired stages")
     if _is_kaggle(c, stage):
         if offer is not None or cheapest or max_dph is not None or max_hours is not None:
             fail("--offer, --cheapest, --max-dph and --max-hours are for vast.ai stages")

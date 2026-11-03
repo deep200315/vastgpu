@@ -16,6 +16,8 @@ After the deadline it retries the destroy every 5 minutes; a successful destroy 
 container and the loop with it. vast.ai limits onstart to 4048 characters ("Key Quirks").
 """
 
+from datetime import datetime
+
 LOG_PATH = "/var/log/vastgpu-watchdog.log"
 ONSTART_LIMIT = 4048
 API = "https://console.vast.ai/api/v0"
@@ -85,6 +87,26 @@ def armed_probe(max_hours: float) -> str:
         f"elif grep -q 'vastgpu-watchdog NOT ARMED' {LOG_PATH} 2>/dev/null; "
         f"then echo {NOT_ARMED}; else echo {WAITING}; fi"
     )
+
+
+DEADLINE_KEY = "deadline_utc="
+
+
+def deadline_probe() -> str:
+    """Remote command that prints the armed watchdog's `deadline_utc=<UTC ISO time>`."""
+    return f"grep -oE '{DEADLINE_KEY}[0-9TZ:-]+' {LOG_PATH} | tail -n 1"
+
+
+def parse_deadline(out: str) -> datetime | None:
+    """The deadline deadline_probe printed, or None when it printed nothing usable."""
+    text = out.strip()
+    if not text.startswith(DEADLINE_KEY):
+        return None
+    try:
+        when = datetime.fromisoformat(text.removeprefix(DEADLINE_KEY))
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None
 
 
 def diagnostics_command() -> str:

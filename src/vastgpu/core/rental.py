@@ -5,8 +5,9 @@ import shlex
 import signal
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 
@@ -142,17 +143,27 @@ def _rejected(e: VastaiError) -> bool:
 # up -------------------------------------------------------------------------
 
 
-def up(
+@dataclass(frozen=True)
+class Plan:
+    """A checked rental, not yet created: the stage, its deadline and the offers to try."""
+
+    stage: Stage
+    label: str
+    hours: float
+    max_dph: float
+    candidates: list[tuple[int, Offer | None]]
+
+
+def plan_up(
     ctx: Ctx,
     stage_name: str,
     offer_id: int | None,
     max_dph: float,
     max_hours: float | None,
-    yes: bool,
     cheapest: bool = False,
-) -> InstanceState:
-    """Rent one instance: the offer given, or with cheapest the cheapest fitting offer now
-    (trying the next ones when vast.ai refuses one)."""
+) -> Plan:
+    """Check the arguments, pick the offer (or with cheapest the cheapest fitting offers now)
+    and print what the rental costs. Nothing is created."""
     stage = ctx.stage(stage_name)
     label = ctx.label(stage_name)
     hours = stage.max_hours if max_hours is None else max_hours
@@ -199,13 +210,18 @@ def up(
             f"the instance's real price and GPU are checked before anything runs"
         )
         say(f"cost ceiling: ${max_dph:.4f}/h (--max-dph) x {hours:g} h = ${max_dph * hours:.2f}")
-    if not yes:
-        raise VastgpuError("refusing to rent without --yes: creating an instance is a purchase")
+    return Plan(stage, label, hours, max_dph, candidates)
 
+
+def create(ctx: Ctx, plan: Plan, pair: str | None = None) -> tuple[InstanceState, bool]:
+    """Create the instance (trying the next candidate when vast.ai refuses one) and record its
+    state. Returns the state and whether its GPU still needs checking (an offer no search
+    showed). Nothing is left behind when this raises."""
+    stage, label = plan.stage, plan.label
     ctx.store.ensure()
     onstart = ctx.store.tmp_dir / f"onstart-{label}.sh"
-    onstart.write_text(watchdog.render(label, hours))
-    for n, candidate in enumerate(candidates, start=1):
+    onstart.write_text(watchdog.render(label, plan.hours))
+    for n, candidate in enumerate(plan.candidates, start=1):
         chosen_id = candidate[0]
         say(f"creating instance from offer {chosen_id} ({stage.image}, {stage.disk_gb} GB disk)")
         try:
@@ -219,7 +235,7 @@ def up(
                     f"{e}\nThe create may still have gone through: check `vastai show "
                     f"instances` for label {label} and destroy it if it is there."
                 ) from None
-            if _rejected(e) and n < len(candidates):
+            if _rejected(e) and n < len(plan.candidates):
                 warn(f"vast.ai refused offer {chosen_id} ({e}); trying the next cheapest")
                 continue
             if _rejected(e):
@@ -237,27 +253,51 @@ def up(
         instance_id=instance_id,
         offer_id=chosen_id,
         started_at=ctx.clock.now(),
-        max_dph=max_dph,
-        max_hours=hours,
+        max_dph=plan.max_dph,
+        max_hours=plan.hours,
         image=stage.image,
         gpu_name=offer.gpu_name if offer else None,
         num_gpus=offer.num_gpus if offer else None,
         vm=stage.vm,
+        pair=pair,
     )
     ctx.store.write_state(state)
     say(f"created instance {instance_id} ({label}); state: {ctx.store.state_path(label)}")
+    return state, offer is None
+
+
+def fail_up(ctx: Ctx, state: InstanceState, error: BaseException) -> None:
+    """After a failed bring_up: keep diagnostics when the watchdog did not arm, then destroy."""
+    reason = f"up failed: {error or type(error).__name__}"
+    if isinstance(error, ArmError):
+        save_diagnostics(ctx, ctx.store.read_state(state.label) or state, str(error))
+    warn(f"{reason}; destroying instance {state.instance_id}")
+    destroy_and_close(ctx, ctx.store.read_state(state.label) or state, reason)
+
+
+def up(
+    ctx: Ctx,
+    stage_name: str,
+    offer_id: int | None,
+    max_dph: float,
+    max_hours: float | None,
+    yes: bool,
+    cheapest: bool = False,
+) -> InstanceState:
+    """Rent one instance: the offer given, or with cheapest the cheapest fitting offer now
+    (trying the next ones when vast.ai refuses one)."""
+    plan = plan_up(ctx, stage_name, offer_id, max_dph, max_hours, cheapest)
+    if not yes:
+        raise VastgpuError("refusing to rent without --yes: creating an instance is a purchase")
+    state, verify_gpu = create(ctx, plan)
     try:
-        return _bring_up(ctx, state, verify_gpu=offer is None)
+        return bring_up(ctx, state, verify_gpu=verify_gpu)
     except BaseException as e:
-        if isinstance(e, ArmError):
-            _save_diagnostics(ctx, ctx.store.read_state(label) or state, str(e))
-        warn(f"up failed: {e or type(e).__name__}; destroying instance {instance_id}")
-        latest = ctx.store.read_state(label) or state
-        _destroy_and_close(ctx, latest, f"up failed: {e or type(e).__name__}")
+        fail_up(ctx, state, e)
         raise
 
 
-def _save_diagnostics(ctx: Ctx, state: InstanceState, reason: str) -> None:
+def save_diagnostics(ctx: Ctx, state: InstanceState, reason: str) -> None:
     """Before destroying an instance whose watchdog did not arm: its watchdog log, disk and
     tools, into logs/ and the console. Bounded, and never in the way of the destroy."""
     stamp = f"{ctx.clock.now():%Y%m%dT%H%M%SZ}"
@@ -312,12 +352,13 @@ def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
             gpu_name=state.gpu_name,
             num_gpus=state.num_gpus,
             vm=state.vm,
+            pair=state.pair,
         )
     )
     return state
 
 
-def _bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> InstanceState:
+def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> InstanceState:
     poll = ctx.settings.poll_seconds
     boot_timeout, arm_timeout = (
         (ctx.settings.vm_boot_timeout_s, ctx.settings.vm_arm_timeout_s)
@@ -369,10 +410,26 @@ def _bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Insta
         if ctx.clock.monotonic() > deadline:
             raise ArmError(f"watchdog not armed after {arm_timeout:.0f}s ({last})")
         ctx.clock.sleep(poll)
+    state = _record_deadline(ctx, state)
     say(
         f"watchdog armed: instance {state.instance_id} destroys itself after "
         f"{state.max_hours:g} h. Next: push, run, pull, down."
     )
+    return state
+
+
+def _record_deadline(ctx: Ctx, state: InstanceState) -> InstanceState:
+    """The armed watchdog's deadline, for VASTGPU_DEADLINE_UTC; a warning when unreadable."""
+    try:
+        code, out, _ = remote.ssh_capture(ctx.ssh(state, watchdog.deadline_probe()), timeout=60)
+    except VastgpuError:
+        code, out = 1, ""
+    deadline = watchdog.parse_deadline(out) if code == 0 else None
+    if deadline is None:
+        warn(f"warning: could not read instance {state.instance_id}'s watchdog deadline")
+        return state
+    state = state.model_copy(update={"deadline_utc": deadline})
+    ctx.store.write_state(state)
     return state
 
 
@@ -393,7 +450,7 @@ def _wait_gone(ctx: Ctx, instance_id: int) -> None:
         ctx.clock.sleep(ctx.settings.poll_seconds)
 
 
-def _destroy_and_close(ctx: Ctx, state: InstanceState, reason: str) -> DownRecord | None:
+def destroy_and_close(ctx: Ctx, state: InstanceState, reason: str) -> DownRecord | None:
     if state.dph is None:
         inst = vastai.show_instance(state.instance_id)
         if inst is not None:
@@ -417,7 +474,7 @@ def _destroy_and_close(ctx: Ctx, state: InstanceState, reason: str) -> DownRecor
 def down(ctx: Ctx, stage_name: str, reason: str = "down") -> DownRecord | None:
     state = ctx.require_state(ctx.label(stage_name))
     say(f"destroying instance {state.instance_id} ({state.label})")
-    record = _destroy_and_close(ctx, state, reason)
+    record = destroy_and_close(ctx, state, reason)
     say(f"instance {state.instance_id} is gone")
     if record is not None:
         say(ledger_line(record))
@@ -470,6 +527,7 @@ def run_env(ctx: Ctx, stage: Stage, state: InstanceState, git_commit: str) -> di
         "VASTGPU_IMAGE": state.image or stage.image,
         "VASTGPU_GPU_NAME": state.gpu_name or "",
         "VASTGPU_NUM_GPUS": "" if state.num_gpus is None else str(state.num_gpus),
+        "VASTGPU_DEADLINE_UTC": utc(state.deadline_utc),
     }
     values = {
         "dph": env["VASTGPU_DPH"],
@@ -484,7 +542,19 @@ def run_env(ctx: Ctx, stage: Stage, state: InstanceState, git_commit: str) -> di
     return env | fill_env(stage, values)
 
 
-def run(ctx: Ctx, stage_name: str) -> int:
+def utc(when: datetime | None) -> str:
+    return "" if when is None else f"{when.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"
+
+
+def run(
+    ctx: Ctx,
+    stage_name: str,
+    extra_env: dict[str, str] | None = None,
+    around: tuple[str, str] | None = None,
+) -> int:
+    """setup then run over ssh; returns the remote exit code. extra_env is exported too, and
+    around is shell run before the stage's run (it must succeed) and after it, whatever the
+    run's exit code."""
     stage = ctx.stage(stage_name)
     state = ctx.require_state(ctx.label(stage_name))
     if state.dph is None:
@@ -494,11 +564,15 @@ def run(ctx: Ctx, stage_name: str) -> int:
     missing = [r.name for r in ctx.config.extra_repos if r.name not in state.extra_commits]
     if missing:
         raise VastgpuError(f"extra repos {missing} were not pushed; run push again")
-    env = run_env(ctx, stage, state, state.git_commit)
+    env = run_env(ctx, stage, state, state.git_commit) | (extra_env or {})
     exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+    body = f"( {stage.run} )"
+    if around is not None:
+        before, after = around
+        body = f"{before} && {{ {body}; code=$?; {after}; exit $code; }}"
     command = (
         f"export {exports} && cd {shlex.quote(ctx.config.remote_dir)} "
-        f"&& ( {stage.setup} ) && ( {stage.run} )"
+        f"&& ( {stage.setup} ) && {body}"
     )
     log = (
         ctx.store.logs_dir
@@ -544,7 +618,28 @@ def _hold_on(signum: int, frame: FrameType | None) -> None:
     warn(f"{signal.Signals(signum).name} ignored: still destroying the instance, please wait")
 
 
-def _last_down(ctx: Ctx, label: str, since: datetime) -> DownRecord | None:
+@contextlib.contextmanager
+def guarded_signals() -> Iterator[Callable[[], None]]:
+    """SIGINT and SIGTERM raise Interrupted inside the block, so `finally` runs. Calling the
+    function it yields makes them wait instead, for the destroy; the old handlers come back
+    at the end."""
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+    for sig in signals:
+        signal.signal(sig, _raise_interrupted)
+
+    def hold() -> None:
+        for sig in signals:
+            signal.signal(sig, _hold_on)
+
+    try:
+        yield hold
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def last_down(ctx: Ctx, label: str, since: datetime) -> DownRecord | None:
     downs = [
         r
         for r in ctx.store.records()
@@ -568,48 +663,46 @@ def run_all(
     """
     label = ctx.label(stage_name)
     began = ctx.clock.now()
-    signals = (signal.SIGINT, signal.SIGTERM)
-    previous = {sig: signal.getsignal(sig) for sig in signals}
-    for sig in signals:
-        signal.signal(sig, _raise_interrupted)
     code = 1
-    try:
-        ran = interrupted = False
+    with guarded_signals() as hold:
         try:
-            up(ctx, stage_name, offer_id, max_dph, max_hours, yes, cheapest)
-            push(ctx, stage_name)
-            ran = True
-            code = run(ctx, stage_name)
-        except Interrupted as e:
-            warn(f"{e} received: cleaning up")
-            code, interrupted = 130, True
-        except VastgpuError as e:
-            warn(f"error: {e}")
-            code = 1
-        if ran and not interrupted:  # pull even if run failed
+            ran = interrupted = False
             try:
-                pull(ctx, stage_name)
+                up(ctx, stage_name, offer_id, max_dph, max_hours, yes, cheapest)
+                push(ctx, stage_name)
+                ran = True
+                code = run(ctx, stage_name)
             except Interrupted as e:
-                warn(f"{e} received during pull: cleaning up")
-                code = 130
+                warn(f"{e} received: cleaning up")
+                code, interrupted = 130, True
             except VastgpuError as e:
-                warn(f"error: pull failed: {e}")
-                code = code or 1
-    finally:
-        for sig in signals:
-            signal.signal(sig, _hold_on)
-        try:
-            code = _final_down(ctx, stage_name, label, code)
+                warn(f"error: {e}")
+                code = 1
+            if ran and not interrupted:  # pull even if run failed
+                code = pull_after_run(ctx, stage_name, code)
         finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
-    record = _last_down(ctx, label, began)
+            hold()
+            code = final_down(ctx, stage_name, label, code)
+    record = last_down(ctx, label, began)
     if record is not None:
         say(ledger_line(record))
     return code
 
 
-def _final_down(ctx: Ctx, stage_name: str, label: str, code: int) -> int:
+def pull_after_run(ctx: Ctx, stage_name: str, code: int) -> int:
+    """pull, keeping run's exit code; 130 if interrupted, at least 1 if pull failed."""
+    try:
+        pull(ctx, stage_name)
+    except Interrupted as e:
+        warn(f"{e} received during pull: cleaning up")
+        return 130
+    except VastgpuError as e:
+        warn(f"error: pull failed: {e}")
+        return code or 1
+    return code
+
+
+def final_down(ctx: Ctx, stage_name: str, label: str, code: int) -> int:
     for attempt in range(1, 4):
         if ctx.store.read_state(label) is None:
             return code

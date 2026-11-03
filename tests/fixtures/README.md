@@ -25,9 +25,11 @@ and change its provenance to `recorded <date>`.
 | `synthetic_offers_wrong_type.json` | `search offers --raw` | strings where numbers belong, refused | synthetic |
 | `synthetic_offers_not_json.txt` | `search offers --raw` | an HTML error page on stdout, refused | synthetic |
 | `synthetic_create.json` | `create instance --raw` | create-instance "Return value" (`success`, `new_contract`) | synthetic |
+| `synthetic_create_runner.json` | `create instance --raw` | the same, for a paired stage's second create | synthetic |
 | `synthetic_create_no_contract.json` | `create instance --raw` | the same without `new_contract`, refused | synthetic |
 | `synthetic_instance_loading.json` | `show instance --raw` | API show-instance (`actual_status` loading, `dph_total`) | synthetic |
 | `synthetic_instance_running.json` | `show instance --raw` | the same, running | synthetic |
+| `synthetic_instance_runner_running.json` | `show instance --raw` | the same shape for a paired stage's second instance (a VM runner) | synthetic |
 | `synthetic_instance_running_doc_names.json` | `show instance --raw` | the CLI doc names (`status`, `dph`) | synthetic |
 | `synthetic_instance_provisioning_doc_names.json` | `show instance --raw` | null status while provisioning | synthetic |
 | `synthetic_instance_exited.json` | `show instance --raw` | `exited`, which never reaches running | synthetic |

@@ -251,7 +251,30 @@ class KaggleStage(_StageChecks):
         return bool(self.machine_shape != CPU_SHAPE)
 
 
-AnyStage = Annotated[Stage | KaggleStage, Field(discriminator="backend")]
+class Pair(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: str  # the vast.ai stage that serves, e.g. vLLM on 127.0.0.1:<port>
+    runner: str  # the vast.ai stage that runs the job against it
+    # The model box's 127.0.0.1:<port>, forwarded over ssh to the runner's 127.0.0.1:<port>.
+    port: Annotated[int, Field(ge=1, le=65535)] = 8000
+
+
+class PairStage(_StageChecks):
+    """Two vast.ai stages rented together (`pair = { model = ..., runner = ... }`): run-all
+    rents both, runs the model's setup and run, then the runner's with an ssh tunnel to the
+    model, pulls both and destroys both. Each side is an ordinary stage with its own filters,
+    image, vm flag, setup, run, results and max_hours."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    description: str = Field(min_length=1)
+    backend: Literal["pair"]
+    pair: Pair
+
+
+AnyStage = Annotated[Stage | KaggleStage | PairStage, Field(discriminator="backend")]
 
 
 class ExtraRepo(BaseModel):
@@ -279,6 +302,24 @@ class ExtraRepo(BaseModel):
         return PurePosixPath(self.path).name
 
 
+def _check_pair(stage: PairStage, by_name: dict[str, Stage | KaggleStage | PairStage]) -> None:
+    sides = (stage.pair.model, stage.pair.runner)
+    if sides[0] == sides[1]:
+        raise ValueError(f"pair {stage.name}: model and runner must be two stages")
+    found = []
+    for side in sides:
+        sub = by_name.get(side)
+        if not isinstance(sub, Stage):
+            raise ValueError(f"pair {stage.name}: {side!r} must name a vast.ai stage in this file")
+        found.append(sub)
+    shared = set(found[0].results) & set(found[1].results)
+    if shared:
+        raise ValueError(
+            f"pair {stage.name}: both sides list results {sorted(shared)}; each pulls into the "
+            f"same project dir, so give them different paths"
+        )
+
+
 class ProjectConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
 
@@ -290,14 +331,17 @@ class ProjectConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _default_backend(cls, data: Any) -> Any:
-        """A stage without `backend` is a vast.ai stage, as before backends existed."""
+        """A stage without `backend` is a vast.ai stage, as before backends existed, or a
+        paired stage when it declares `pair`."""
         if isinstance(data, dict):
             for key in ("stage", "stages"):
                 if isinstance(data.get(key), list):
                     data = {
                         **data,
                         key: [
-                            {"backend": "vast", **s} if isinstance(s, dict) else s
+                            {"backend": "pair" if "pair" in s else "vast", **s}
+                            if isinstance(s, dict)
+                            else s
                             for s in data[key]
                         ],
                     }
@@ -326,9 +370,13 @@ class ProjectConfig(BaseModel):
         dirs = [self.remote_dir, *(r.remote_dir for r in self.extra_repos)]
         if len(set(dirs)) != len(dirs):
             raise ValueError(f"remote_dir values must be unique, got {dirs}")
+        by_name = {s.name: s for s in self.stages}
+        for stage in self.stages:
+            if isinstance(stage, PairStage):
+                _check_pair(stage, by_name)
         return self
 
-    def stage(self, name: str) -> Stage | KaggleStage:
+    def stage(self, name: str) -> Stage | KaggleStage | PairStage:
         for stage in self.stages:
             if stage.name == name:
                 return stage

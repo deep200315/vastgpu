@@ -125,11 +125,14 @@ def test_up_happy_path(fake: Fake) -> None:
     assert (state["image"], state["gpu_name"], state["num_gpus"]) == rented
     assert fake.calls_named("destroy") == []
 
-    (probe,) = fake.ssh_calls()
+    probe, deadline = fake.ssh_calls()
     assert probe[:4] == ["-p", "2222", "-o", "StrictHostKeyChecking=accept-new"]
     assert probe[-2] == "root@127.0.0.1"
     assert probe[-1] == watchdog.armed_probe(1.5)
     assert "sleep_seconds=5400$" in probe[-1]
+    # Once armed, the watchdog's own deadline is read back for VASTGPU_DEADLINE_UTC.
+    assert deadline[-1] == watchdog.deadline_probe()
+    assert state["deadline_utc"] == "2026-11-03T12:00:00Z"
 
 
 @pytest.mark.integration

@@ -134,6 +134,7 @@ def summarize(
                 hours=hours,
                 cost=cost,
                 open=down is None,
+                pair=up.pair,
             )
         )
     closed = [r for r in rentals if not r.open]

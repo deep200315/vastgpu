@@ -6,7 +6,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from vastgpu.core.vastai import VastgpuError
-from vastgpu.schemas.project import KaggleStage, ProjectConfig, Stage
+from vastgpu.schemas.project import KaggleStage, PairStage, ProjectConfig, Stage
 from vastgpu.schemas.vast import Offer
 
 CONFIG_PATH = Path("gpu") / "vastai.toml"
@@ -29,7 +29,7 @@ def load_project(project_dir: Path) -> ProjectConfig:
         raise VastgpuError(f"{path} is invalid:\n{e}") from None
 
 
-def get_any_stage(config: ProjectConfig, name: str) -> Stage | KaggleStage:
+def get_any_stage(config: ProjectConfig, name: str) -> Stage | KaggleStage | PairStage:
     try:
         return config.stage(name)
     except KeyError:
@@ -45,7 +45,20 @@ def get_stage(config: ProjectConfig, name: str) -> Stage:
             f"stage {name!r} runs on Kaggle: use push, status, pull or run-all, "
             f"not the vast.ai commands"
         )
+    if isinstance(stage, PairStage):
+        raise VastgpuError(
+            f"stage {name!r} pairs {stage.pair.model} and {stage.pair.runner}: use run-all or "
+            f"down on it, or any command on one side's own stage"
+        )
     return stage
+
+
+def get_pair(config: ProjectConfig, name: str) -> tuple[PairStage, Stage, Stage]:
+    """A paired stage with its model and runner stages."""
+    stage = get_any_stage(config, name)
+    if not isinstance(stage, PairStage):
+        raise VastgpuError(f"stage {name!r} is not a paired stage")
+    return stage, get_stage(config, stage.pair.model), get_stage(config, stage.pair.runner)
 
 
 def _num(x: float) -> str:
