@@ -2,19 +2,26 @@
 """Fake `ssh` for tests. Appends argv to $FAKE_SSH_LOG; the last argument is the remote command.
 
 - the watchdog probe (`grep ... vastgpu-watchdog armed ...`) exits $FAKE_SSH_ARMED (default 0)
-- the unpack command (`... tar -xzf ...`) exits 0
+- push (`... tar -xf - -C <dir>`): reads the tar on stdin, refuses one that is not a tar, and
+  saves it under $FAKE_SSH_RECEIVED if set
+- pull (`cd <dir> && tar -cf - -- <path>`): writes a tar holding <path>/pulled.txt if <path>
+  is one of the vastai scenario's remote_files, else tar's error and exit 2
 - anything else is the stage run:
   FAKE_SSH_HANG=1       write its pid to $FAKE_SSH_PIDFILE, print "remote: hanging", then wait
                         to be killed (for signal tests), 120 s at most so it can never linger
-  FAKE_SSH_EXEC=1       run the command locally with bash and exit with its code
   otherwise             print two lines and exit $FAKE_SSH_EXIT (default 0)
+FAKE_SSH_EXEC=1 runs every command except the watchdog probe locally with bash instead, stdin
+and all, with PATH=$FAKE_SSH_REMOTE_PATH when set (an image without rsync, say).
 """
 
+import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 argv = sys.argv[1:]
@@ -24,7 +31,37 @@ command = argv[-1]
 
 if "vastgpu-watchdog armed" in command:
     sys.exit(int(os.environ.get("FAKE_SSH_ARMED", "0")))
-if "tar -xzf" in command:
+if os.environ.get("FAKE_SSH_EXEC") == "1":
+    env = dict(os.environ)
+    if os.environ.get("FAKE_SSH_REMOTE_PATH"):
+        env["PATH"] = os.environ["FAKE_SSH_REMOTE_PATH"]
+    sys.exit(subprocess.run(["/bin/bash", "-c", command], env=env, check=False).returncode)
+if "tar -xf - -C" in command:
+    data = sys.stdin.buffer.read()
+    try:
+        names = tarfile.open(fileobj=io.BytesIO(data), mode="r:").getnames()
+    except tarfile.TarError as e:
+        sys.stderr.write(f"tar: This does not look like a tar archive ({e})\n")
+        sys.exit(2)
+    if os.environ.get("FAKE_SSH_RECEIVED"):
+        received = Path(os.environ["FAKE_SSH_RECEIVED"])
+        received.mkdir(parents=True, exist_ok=True)
+        (received / f"{len(list(received.iterdir()))}.tar").write_bytes(data)
+    sys.exit(0 if names else 2)
+if "tar -cf - --" in command:
+    path = shlex.split(command)[-1]
+    scenario = json.loads(Path(os.environ["FAKE_VASTAI_SCENARIO"]).read_text())
+    if path not in scenario.get("remote_files", []):
+        sys.stderr.write(f"tar: {path}: Cannot stat: No such file or directory\n"
+                         "tar: Exiting with failure status due to previous errors\n")
+        sys.exit(2)
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:") as tar:
+        body = b"synthetic result\n"
+        info = tarfile.TarInfo(f"{path}/pulled.txt")
+        info.size = len(body)
+        tar.addfile(info, io.BytesIO(body))
+    sys.stdout.buffer.write(out.getvalue())
     sys.exit(0)
 if os.environ.get("FAKE_SSH_HANG"):
     if os.environ.get("FAKE_SSH_PIDFILE"):
@@ -33,8 +70,6 @@ if os.environ.get("FAKE_SSH_HANG"):
     signal.alarm(120)  # SIGALRM ends it if nothing else does
     signal.pause()  # the test signals vastgpu, which kills this process
     sys.exit(0)
-if os.environ.get("FAKE_SSH_EXEC") == "1":
-    sys.exit(subprocess.run(["bash", "-c", command], check=False).returncode)
 print("remote: setup done")
 print("remote: run done")
 sys.exit(int(os.environ.get("FAKE_SSH_EXIT", "0")))

@@ -140,7 +140,7 @@ def check(
                 else "key check failed: unexpected output from vastai show instances",
             )
 
-    for tool, why in (("ssh", "run and push"), ("rsync", "vastai copy runs rsync")):
+    for tool, why in (("ssh", "push, run and pull: tar streams over it"),):
         found = shutil.which(tool)
         line(found is not None, f"{tool} {'at ' + found if found else 'not on PATH'} ({why})")
 

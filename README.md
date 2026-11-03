@@ -9,11 +9,11 @@ A stage can instead run on Kaggle's free GPUs (`backend = "kaggle"`, through the
 `kaggle` CLI): the code goes up as a private dataset, the stage runs in a private script kernel,
 and the output comes back with the hours it used. See "Kaggle stages" below.
 
-Version 0.5.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.6.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
-`--cheapest`).
+`--cheapest`, 0.6.0 pushes and pulls by streaming tar over ssh instead of `vastai copy`).
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -50,12 +50,12 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 
 | Command | What it does |
 | --- | --- |
-| `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` and `rsync` exist; `gpu/vastai.toml` validates. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
+| `check [--online]` | `vastai` is on PATH and runs (`vastai --version`); an API key is configured (`VAST_API_KEY` is set or `~/.config/vastai/vast_api_key` exists; the file is never read); `ssh` exists; `gpu/vastai.toml` validates. `--online` adds one read-only call (`vastai show instances`) and prints only `key accepted` or `key check failed: HTTP <code>`. |
 | `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, VM (vms_enabled), location. |
 | `up --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | Rents one instance: the offer given, or with `--cheapest` the cheapest offer that fits the stage and `--max-dph` right now. Details below. |
-| `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar.gz HEAD`, `vastai copy local:<tmp> C.<id>:/workspace/<file>`, unpack into its `remote_dir` over ssh. Records the SHAs in the state file. |
+| `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar HEAD` streamed into `ssh ... 'mkdir -p <remote_dir> && tar -xf - -C <remote_dir>'`. The instance needs only `tar`. A failure prints ssh's exit code and stderr. Records the SHAs in the state file. |
 | `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
-| `pull --stage S` | `vastai copy C.<id>:<remote_dir>/<path> local:<project>/<parent of path>` for each results path (see "copy nesting" below). A missing path is a warning. |
+| `pull --stage S` | For each results path, `ssh ... 'cd <remote_dir> && tar -cf - -- <path>'` into a temp file, unpacked into the project with Python's `tarfile` (the `data` filter: no absolute paths, nothing outside the project). A missing path is a warning with ssh's exit code and tar's message. |
 | `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. |
 | `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Prints the ledger line at the end. |
 | `ledger [--json]` | Every rental: start, end, label, instance, offer, real $/h, hours, cost, and the total. Open rentals (an `up` with no `down`) are flagged with `!!! OPEN RENTAL` and the exact `down` command. |
@@ -175,10 +175,9 @@ docs.vast.ai virtual-machines page, read 2026-11-03).
 - `up` waits `VASTGPU_VM_BOOT_TIMEOUT_S` (2400 s) for running and `VASTGPU_VM_ARM_TIMEOUT_S`
   (1200 s) for the watchdog, twice the container defaults: VMs have "Slower creation and boot
   times" (no figures given).
-- A VM is SSH-only ("Currently only SSH is supported"), and `vastai copy` refuses paths of a VM
-  ("copy between VM instances does not currently support subpaths", `cli/commands/storage.py:123-126`).
-  So `push` and `pull` use `scp -r` over the instance's own ssh host and port, with the same
-  per-instance known_hosts file and batch options as `ssh`.
+- A VM is SSH-only ("Currently only SSH is supported"); `push` and `pull` stream tar over ssh
+  there as everywhere (`vastai copy` would refuse paths of a VM anyway: "copy between VM
+  instances does not currently support subpaths", `cli/commands/storage.py:123-126`).
 - The state file and the ledger's `up` record carry `vm: true`.
 
 ### Kaggle stages (`backend = "kaggle"`)
@@ -300,7 +299,6 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
 | `create instance <id> --image --disk --ssh --direct --label --cancel-unavail --onstart <file>` | docs `cli/reference/create-instance`; `cli/commands/instances.py:122-150` (the onstart file is read locally, `:84-86`). Result `{"success": true, "new_contract": <id>}` (docs "Return value"). |
 | `show instance <id>` | docs `cli/reference/show-instance` and `api-reference/instances/show-instance`; `instances.py:41-58` (`{"instances": null}` when not found). Fields `actual_status` (or `status`), `dph_total` (or `dph`), `cur_state` (`unloaded` = released on destroy). |
 | `destroy instance <id> -y` | docs `cli/reference/destroy-instance`; `instances.py:226-248`. |
-| `copy SRC DST`, `C.<id>:path`, `local:path` | docs `cli/reference/copy` and `guides/instances/storage/data-movement`; `cli/commands/storage.py:35-118`. |
 | `ssh-url <id>` | docs `cli/reference/ssh-url`; `cli/commands/misc.py:153-225` (prints `ssh://root@host:port`). |
 | `show instances` (check `--online`) | docs `cli/reference/show-instances`; `instances.py:1060-1063` (a flat JSON list). |
 | `CONTAINER_ID`, `CONTAINER_API_KEY` | docs `guides/instances/docker-environment`, "Predefined Variables" and "Using the CLI from Inside an Instance"; also `serverless/remote/serve_deployment.py:25-28`. |
@@ -317,13 +315,11 @@ subcommand (`cli/parser.py`, `apwrap.add_argument`).
   and destroys nothing (`instances.py:237-247`). The docs page does not list `-y`. Both vastgpu
   and the watchdog pass it, and the watchdog pins 1.10.0. It also discards the API result, so
   `--raw` prints nothing on success (`instances.py:248`); vastgpu verifies with `show instance`.
-- **`copy` ignores rsync's exit code** (`storage.py:102-118`). vastgpu requires the printed rsync
-  line, then verifies: push by unpacking the archive over ssh, pull by checking the local path
-  and rsync's error text.
-- **copy nesting.** rsync puts a source directory *inside* the destination unless the source ends
-  in `/` (docs `data-movement`: "Leave a '/' at the end of the source directory..."). So `pull`
-  copies `C.<id>:<remote_dir>/<path>` into `local:<project>/<parent of path>`, which lands at
-  `<project>/<path>` for files and directories alike, instead of `local:<project>/<path>`.
+- **vastgpu does not use `vastai copy`** (since 0.6.0). It runs rsync on both ends
+  (`storage.py:35-118`), ignores rsync's exit code (`storage.py:102-118`), and the
+  `nvidia/cuda:*-devel` images ship no rsync: the first real rental (2026-11-03, RTX 4090,
+  $0.05) failed at push that way, with no detail. Streaming tar over the ssh vastgpu already
+  uses needs only `tar` on the instance, and reports ssh's exit code and stderr.
 
 ### Could not confirm
 
@@ -353,14 +349,15 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
 
 - **Fakes.** A fake `vastai` (`tests/fakes/vastai`) placed first on PATH replays the fixtures
   in `tests/fixtures/` and logs its argv, so tests assert the exact commands. A fake `ssh` does
-  the same and can run the remote command locally; a fake `scp` serves VM stages. A fake
+  the same, can run the remote command locally (optionally on a PATH with only `tar` and
+  `mkdir`, to show nothing needs rsync), and streams tar for push and pull. A fake
   `kaggle` answers in the 2.2.5 CLI's shapes, keeps what was uploaded, and can run the
   generated kernel script on the uploaded archives, so that script is tested end to end. No
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
   stops at collection otherwise), and `contract` is added on top. `make test-counts`: 82 unit,
-  76 integration, 4 e2e, 3 live, 27 contract.
+  78 integration, 4 e2e, 3 live, 27 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves

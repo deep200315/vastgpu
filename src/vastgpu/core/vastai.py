@@ -222,16 +222,3 @@ def ssh_url(instance_id: int) -> tuple[str, int]:
     if not match:
         raise VastaiError(f"ssh-url: expected ssh://root@host:port, got: {_tail(out.stdout)}")
     return match.group(1), int(match.group(2))
-
-
-def copy(src: str, dst: str) -> Output:
-    """`vastai copy SRC DST` (docs.vast.ai/cli/reference/copy; storage.py:35-128).
-
-    With a local side it prints the rsync command and runs rsync, but ignores rsync's exit
-    code (storage.py:102-118), so success here only means rsync was started. Callers verify
-    the result themselves.
-    """
-    out = call(["copy", src, dst], timeout=None)
-    if not any(line.startswith("rsync ") for line in out.stdout.splitlines()):
-        raise VastaiError(f"copy {src} -> {dst} did not start rsync: {_tail(out.stdout)}")
-    return out

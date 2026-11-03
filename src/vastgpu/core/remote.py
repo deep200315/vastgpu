@@ -1,7 +1,10 @@
 """ssh to the instance and git on this Mac, always with argument lists."""
 
+import shlex
 import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 from vastgpu.core.vastai import VastgpuError
@@ -23,23 +26,64 @@ def ssh_argv(host: str, port: int, known_hosts: Path, command: str) -> list[str]
     return ["ssh", "-p", str(port), *_ssh_options(known_hosts), f"root@{host}", command]
 
 
-def scp_argv(port: int, known_hosts: Path, source: str, dest: str) -> list[str]:
-    """scp with the same host-key and batch options as ssh; -r copies directories."""
-    return ["scp", "-r", "-P", str(port), *_ssh_options(known_hosts), source, dest]
+def _tail(text: str, limit: int = 600) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else "..." + text[-limit:]
 
 
-def scp(argv: list[str], timeout: float = 3600) -> tuple[int, str]:
-    """Run scp; return its exit code and stderr."""
+def ssh_push(argv: list[str], archive: Path, remote_dir: str, timeout: float = 1800) -> None:
+    """Stream an uncompressed tar archive into `tar -x` on the instance over ssh.
+
+    It needs only tar there: `vastai copy` runs rsync on both ends, and CUDA base images ship
+    no rsync (the first real rental, 2026-11-03, failed at push that way). argv is ssh_argv with
+    any command; the unpack command replaces it."""
+    q = shlex.quote(remote_dir)
+    command = [*argv[:-1], f"mkdir -p {q} && tar -xf - -C {q}"]
     try:
-        proc = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout, check=False,
-            start_new_session=True,
-        )  # fmt: skip
+        with archive.open("rb") as data:
+            proc = subprocess.run(
+                command, stdin=data, capture_output=True, timeout=timeout, check=False,
+                start_new_session=True,
+            )  # fmt: skip
     except subprocess.TimeoutExpired:
-        return 255, f"scp timed out after {timeout:.0f}s"
+        raise VastgpuError(f"pushing into {remote_dir} timed out after {timeout:.0f}s") from None
     except FileNotFoundError:
-        raise VastgpuError("scp is not on PATH") from None
-    return proc.returncode, proc.stderr
+        raise VastgpuError("ssh is not on PATH") from None
+    if proc.returncode != 0:
+        err = proc.stderr.decode(errors="replace")
+        raise VastgpuError(
+            f"unpacking into {remote_dir} on the instance failed: ssh exited {proc.returncode}"
+            + (f": {_tail(err)}" if err.strip() else " with no message")
+        )
+
+
+def ssh_pull(
+    argv: list[str], remote_dir: str, path: str, dest: Path, tmp_dir: Path, timeout: float = 7200
+) -> str | None:
+    """Copy one results path back: `tar -c` on the instance, streamed over ssh into a temp
+    file, then unpacked under dest with tarfile's "data" filter (no absolute paths, no
+    escaping dest). Returns None on success, else what went wrong (exit code and stderr)."""
+    command = [*argv[:-1], f"cd {shlex.quote(remote_dir)} && tar -cf - -- {shlex.quote(path)}"]
+    with tempfile.NamedTemporaryFile(dir=tmp_dir, suffix=".tar") as stream:
+        try:
+            proc = subprocess.run(
+                command, stdout=stream, stderr=subprocess.PIPE, timeout=timeout, check=False,
+                start_new_session=True,
+            )  # fmt: skip
+        except subprocess.TimeoutExpired:
+            return f"timed out after {timeout:.0f}s"
+        except FileNotFoundError:
+            raise VastgpuError("ssh is not on PATH") from None
+        err = proc.stderr.decode(errors="replace")
+        if proc.returncode != 0:
+            return f"ssh exited {proc.returncode}" + (f": {_tail(err)}" if err.strip() else "")
+        stream.flush()
+        try:
+            with tarfile.open(stream.name, mode="r:") as tar:
+                tar.extractall(dest, filter="data")
+        except (tarfile.TarError, OSError) as e:
+            return f"the archive from the instance could not be unpacked: {e}"
+    return None
 
 
 def ssh_quiet(argv: list[str], timeout: float = 120) -> int:
@@ -107,5 +151,5 @@ def require_clean(repo: Path) -> str:
     return git(repo, "rev-parse", "HEAD").strip()
 
 
-def archive(repo: Path, out: Path) -> None:
-    git(repo, "archive", "--format=tar.gz", "-o", str(out), "HEAD")
+def archive(repo: Path, out: Path, *, gzip: bool = True) -> None:
+    git(repo, "archive", f"--format={'tar.gz' if gzip else 'tar'}", "-o", str(out), "HEAD")

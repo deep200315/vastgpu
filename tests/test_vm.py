@@ -1,5 +1,6 @@
 """Stages with vm = true: the search adds vms_enabled=true, offers show it, up waits longer,
-and push and pull use scp because `vastai copy` cannot copy paths of a VM."""
+and push and pull stream tar over ssh, as for every stage (`vastai copy` cannot copy paths of a
+VM anyway)."""
 
 import tomllib
 
@@ -101,16 +102,14 @@ def test_up_refuses_an_offer_that_cannot_run_vms(vm: Fake) -> None:
 
 
 @pytest.mark.integration
-def test_run_all_on_a_vm_moves_files_with_scp_not_vastai_copy(vm: Fake) -> None:
+def test_run_all_on_a_vm_moves_files_over_ssh(vm: Fake) -> None:
     vm.scenario(search="synthetic_offers_vm.json", remote_files=["results"])
     result = vm.invoke("run-all", *STAGE, "--offer", "2001", "--max-dph", "2.5", "--yes")
     assert result.exit_code == 0, result.output
     assert vm.calls_named("copy") == []
-    push, pull_results, pull_profiles = vm.scp_calls()
-    assert push[:4] == ["-r", "-P", "2222", "-o"]
-    assert push[-1].startswith("root@127.0.0.1:/workspace/vastgpu-p2-")
-    assert pull_results[-2:] == ["root@127.0.0.1:/workspace/p2/results", str(vm.project)]
-    assert pull_profiles[-2] == "root@127.0.0.1:/workspace/p2/profiles"
+    remote = [c[-1] for c in vm.ssh_calls()]
+    assert "mkdir -p /workspace/p2 && tar -xf - -C /workspace/p2" in remote
+    assert "cd /workspace/p2 && tar -cf - -- results" in remote
     assert (vm.project / "results" / "pulled.txt").exists()
     assert "warning: results path 'profiles' did not come back" in result.output
     up, down = vm.ledger_lines()

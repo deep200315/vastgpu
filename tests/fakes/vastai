@@ -13,7 +13,7 @@ Scenario keys (all optional):
   show_instances  fixture file for `show instances`
   stderr          {"<verb object>": fixture file}: print it on stderr instead of answering
   ssh_url         text for `ssh-url`
-  remote_files    results paths that exist on the instance (pull creates them locally)
+  remote_files    results paths that exist on the instance (the fake ssh serves them to pull)
   search_missing  offer ids every search leaves out
   search_sample_seed  each search keeps a pseudo-random half of the offers (seeded by this and
                   the call count), as vast.ai's searches return a different sample every time
@@ -94,23 +94,6 @@ elif command == "show instances":
     emit(scenario["show_instances"])
 elif args[0] == "ssh-url":
     print(scenario.get("ssh_url", "ssh://root@127.0.0.1:2222"))
-elif args[0] == "copy":
-    src, dst = args[1], args[2]
-    print(f"copying {src} {dst}")
-    print(f"rsync -arz -v --progress --rsh=ssh -e 'ssh -p 2222' {src} {dst}")
-    if dst.startswith("local:"):
-        remote_path = src.split(":", 1)[1]
-        name = remote_path.rsplit("/", 1)[1]
-        rel = next((p for p in scenario.get("remote_files", []) if remote_path.endswith("/" + p)), None)
-        if rel is None:
-            sys.stderr.write(
-                f'rsync: [sender] link_stat "{remote_path}" failed: No such file or directory (2)\n'
-                "rsync error: some files/attrs were not transferred (code 23)\n"
-            )
-        else:
-            target = Path(dst.split(":", 1)[1]) / name
-            target.mkdir(parents=True, exist_ok=True)
-            (target / "pulled.txt").write_text("synthetic result\n")
 else:
     sys.stderr.write(json.dumps({"error": True, "status_code": 0, "msg": f"fake: {command}"}))
     sys.exit(0)

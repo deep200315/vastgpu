@@ -144,7 +144,6 @@ class Fake:
     state: Path
     vastai_log: Path
     ssh_log: Path
-    scp_log: Path
     kaggle_log: Path
     kaggle_state: Path
     kaggle_scenario_path: Path
@@ -179,11 +178,6 @@ class Fake:
     def kaggle_scenario(self, **values: Any) -> None:
         self.kaggle_scenario_path.write_text(json.dumps(values))
 
-    def scp_calls(self) -> list[list[str]]:
-        if not self.scp_log.exists():
-            return []
-        return [json.loads(line) for line in self.scp_log.read_text().splitlines()]
-
     def calls_named(self, verb: str, obj: str | None = None) -> list[list[str]]:
         return [c for c in self.vastai_calls() if c[:1] == [verb] and (obj is None or c[1] == obj)]
 
@@ -209,7 +203,6 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         state=tmp_path / "fake-state",
         vastai_log=tmp_path / "vastai-argv.jsonl",
         ssh_log=tmp_path / "ssh-argv.jsonl",
-        scp_log=tmp_path / "scp-argv.jsonl",
         kaggle_log=tmp_path / "kaggle-argv.jsonl",
         kaggle_state=tmp_path / "fake-kaggle",
         kaggle_scenario_path=tmp_path / "kaggle-scenario.json",
@@ -246,7 +239,6 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         "FAKE_VASTAI_FIXTURES": str(FIXTURES),
         "FAKE_VASTAI_SCENARIO": str(f.scenario_path),
         "FAKE_SSH_LOG": str(f.ssh_log),
-        "FAKE_SCP_LOG": str(f.scp_log),
         "FAKE_KAGGLE_LOG": str(f.kaggle_log),
         "FAKE_KAGGLE_STATE": str(f.kaggle_state),
         "FAKE_KAGGLE_SCENARIO": str(f.kaggle_scenario_path),

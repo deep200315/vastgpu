@@ -2,6 +2,7 @@
 
 import json
 import re
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -22,13 +23,18 @@ def head(repo: Path) -> str:
     return git(repo, "rev-parse", "HEAD").strip()
 
 
+def pushes(fake: Fake) -> list[str]:
+    """The remote commands of the ssh calls that unpacked a pushed archive."""
+    return [c[-1] for c in fake.ssh_calls() if "tar -xf - -C" in c[-1]]
+
+
 def test_push_refuses_dirty_tree(fake: Fake) -> None:
     up(fake)
     (fake.project / "gpu" / "setup.sh").write_text("echo changed\n")
     result = fake.invoke("push", *STAGE)
     assert result.exit_code == 1
     assert "uncommitted changes" in result.output and "gpu/setup.sh" in result.output
-    assert fake.calls_named("copy") == []
+    assert pushes(fake) == []
 
 
 def test_push_refuses_untracked_files(fake: Fake) -> None:
@@ -37,28 +43,39 @@ def test_push_refuses_untracked_files(fake: Fake) -> None:
     result = fake.invoke("push", *STAGE)
     assert result.exit_code == 1
     assert "notes.txt" in result.output
-    assert fake.calls_named("copy") == []
+    assert pushes(fake) == []
 
 
-def test_push_copies_archive_and_unpacks(fake: Fake) -> None:
+def test_push_streams_the_archive_into_tar_over_ssh(
+    fake: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only tar on the instance: no vastai copy, so no rsync (the first real rental failed at
+    push because the CUDA image has none)."""
+    received = tmp_path / "received"
+    monkeypatch.setenv("FAKE_SSH_RECEIVED", str(received))
     up(fake)
     sha = head(fake.project)
     result = fake.invoke("push", *STAGE)
     assert result.exit_code == 0, result.output
-
-    (copy,) = fake.calls_named("copy")
-    file = f"vastgpu-p2-{sha[:12]}.tar.gz"
-    assert copy[0] == "copy"
-    assert re.fullmatch(rf"local:{re.escape(str(fake.home))}/tmp/[^/]+/{file}", copy[1])
-    assert copy[2:] == [f"C.{INSTANCE_ID}:/workspace/{file}", "--raw"]
-
-    unpack = fake.ssh_calls()[-1][-1]
-    assert unpack == (
-        f"mkdir -p /workspace/p2 && tar -xzf /workspace/{file} -C /workspace/p2 "
-        f"&& rm -f /workspace/{file}"
-    )
+    assert fake.calls_named("copy") == []
+    assert pushes(fake) == ["mkdir -p /workspace/p2 && tar -xf - -C /workspace/p2"]
+    (archive,) = received.iterdir()
+    with tarfile.open(archive) as tar:  # uncompressed, the committed tree at the root
+        assert set(tar.getnames()) >= {"gpu/vastai.toml", "gpu/setup.sh", ".gitignore"}
     state = json.loads(fake.state_file().read_text())
     assert state["git_commit"] == sha and state["extra_commits"] == {}
+
+
+def test_a_failed_unpack_reports_the_exit_code_and_stderr(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    up(fake)
+    monkeypatch.setenv("FAKE_SSH_EXEC", "1")
+    monkeypatch.setenv("FAKE_SSH_REMOTE_PATH", "/nonexistent")  # no tar, no mkdir
+    result = fake.invoke("push", *STAGE)
+    assert result.exit_code == 1
+    assert "unpacking into /workspace/p2 on the instance failed: ssh exited 127" in result.output
+    assert "command not found" in result.output
 
 
 def with_extra_repo(fake: Fake) -> Path:
@@ -76,16 +93,11 @@ def test_push_ships_extra_repos(fake: Fake) -> None:
     up(fake)
     assert fake.invoke("push", *STAGE).exit_code == 0
 
-    copies = fake.calls_named("copy")
-    extra_file = f"vastgpu-02-one-kernel-four-ways-{head(extra)[:12]}.tar.gz"
-    assert [c[2] for c in copies] == [
-        f"C.{INSTANCE_ID}:/workspace/vastgpu-p2-{head(fake.project)[:12]}.tar.gz",
-        f"C.{INSTANCE_ID}:/workspace/{extra_file}",
+    assert pushes(fake) == [
+        "mkdir -p /workspace/p2 && tar -xf - -C /workspace/p2",
+        "mkdir -p /workspace/02-one-kernel-four-ways && tar -xf - -C "
+        "/workspace/02-one-kernel-four-ways",
     ]
-    assert (
-        f"-C /workspace/02-one-kernel-four-ways && rm -f /workspace/{extra_file}"
-        in (fake.ssh_calls()[-1][-1])
-    )
     state = json.loads(fake.state_file().read_text())
     assert state["extra_commits"] == {"02-one-kernel-four-ways": head(extra)}
 
@@ -97,7 +109,7 @@ def test_push_refuses_dirty_extra_repo_before_copying_anything(fake: Fake) -> No
     result = fake.invoke("push", *STAGE)
     assert result.exit_code == 1
     assert "02-one-kernel-four-ways has uncommitted changes" in result.output
-    assert fake.calls_named("copy") == []
+    assert pushes(fake) == []
 
 
 def test_run_refuses_before_push(fake: Fake) -> None:
@@ -185,12 +197,16 @@ def test_pull_copies_each_path_and_warns_on_missing(fake: Fake) -> None:
     up(fake)
     result = fake.invoke("pull", *STAGE)
     assert result.exit_code == 0, result.output
-    assert fake.calls_named("copy") == [
-        ["copy", f"C.{INSTANCE_ID}:/workspace/p2/results", f"local:{fake.project}", "--raw"],
-        ["copy", f"C.{INSTANCE_ID}:/workspace/p2/profiles", f"local:{fake.project}", "--raw"],
+    pulls = [c[-1] for c in fake.ssh_calls() if "tar -cf" in c[-1]]
+    assert pulls == [
+        "cd /workspace/p2 && tar -cf - -- results",
+        "cd /workspace/p2 && tar -cf - -- profiles",
     ]
     assert (fake.project / "results" / "pulled.txt").exists()
-    assert "warning: results path 'profiles' did not come back" in result.output
+    assert (
+        "warning: results path 'profiles' did not come back (ssh exited 2: tar: profiles: "
+        "Cannot stat: No such file or directory"
+    ) in result.output
 
 
 def test_pull_nested_path_goes_to_parent(fake: Fake) -> None:
@@ -198,11 +214,8 @@ def test_pull_nested_path_goes_to_parent(fake: Fake) -> None:
     fake.scenario(remote_files=["out/results"])
     up(fake)
     assert fake.invoke("pull", *STAGE).exit_code == 0
-    (copy,) = fake.calls_named("copy")
-    assert copy[1:3] == [
-        f"C.{INSTANCE_ID}:/workspace/p2/out/results",
-        f"local:{fake.project / 'out'}",
-    ]
+    pulls = [c[-1] for c in fake.ssh_calls() if "tar -cf" in c[-1]]
+    assert pulls == ["cd /workspace/p2 && tar -cf - -- out/results"]
     assert (fake.project / "out" / "results" / "pulled.txt").exists()
 
 

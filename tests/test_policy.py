@@ -47,7 +47,6 @@ def test_the_fakes_shadow_the_real_tools(fake: Fake) -> None:
     path = fake.env["PATH"]
     assert shutil.which("vastai", path=path) == str(FAKES / "vastai")
     assert shutil.which("ssh", path=path) == str(FAKES / "ssh")
-    assert shutil.which("scp", path=path) == str(FAKES / "scp")
     assert shutil.which("kaggle", path=path) == str(FAKES / "kaggle")
     real_home = pwd.getpwuid(os.getuid()).pw_dir
     assert Path(fake.env["HOME"]).resolve() != Path(real_home).resolve()  # no ~/.config/vastai

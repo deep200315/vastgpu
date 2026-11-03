@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import INSTANCE_ID, Fake
+from tests.conftest import INSTANCE_ID, PROJECT_TOML, Fake
 from vastgpu.core.store import Store
 
 VASTGPU = Path(sys.executable).with_name("vastgpu")
@@ -23,8 +23,11 @@ def test_happy_path(fake: Fake) -> None:
     result = fake.invoke(*RUN_ALL, "--yes")
     assert result.exit_code == 0, result.output
     verbs = [c[0] for c in fake.vastai_calls()]
-    assert verbs.index("create") < verbs.index("copy") < verbs.index("destroy")
-    assert len(fake.calls_named("copy")) == 3  # push + two results paths
+    assert verbs.index("create") < verbs.index("destroy")
+    assert "copy" not in verbs
+    remote = [c[-1] for c in fake.ssh_calls()]
+    assert sum("tar -xf - -C" in r for r in remote) == 1  # push
+    assert sum("tar -cf - --" in r for r in remote) == 2  # two results paths
     assert fake.calls_named("destroy") == [DESTROY]
     assert not fake.state_file().exists()
     assert result.output.strip().splitlines()[-1].startswith("ledger: p2-kernels instance 7835610")
@@ -35,7 +38,7 @@ def test_failed_run_still_pulls_and_destroys(fake: Fake, monkeypatch: pytest.Mon
     monkeypatch.setenv("FAKE_SSH_EXIT", "3")
     result = fake.invoke(*RUN_ALL, "--yes")
     assert result.exit_code == 3
-    pulls = [c for c in fake.calls_named("copy") if c[2].startswith("local:")]
+    pulls = [c for c in fake.ssh_calls() if "tar -cf - --" in c[-1]]
     assert len(pulls) == 2
     assert fake.calls_named("destroy") == [DESTROY]
     assert not fake.state_file().exists()
@@ -150,7 +153,7 @@ def test_signal_mid_run_destroys(fake: Fake, sig: signal.Signals) -> None:
     assert proc.returncode == 130, output
     assert f"{sig.name} received: cleaning up" in output
     assert fake.calls_named("destroy") == [DESTROY]
-    assert [c for c in fake.calls_named("copy") if c[2].startswith("local:")] == []  # no pull
+    assert [c for c in fake.ssh_calls() if "tar -cf - --" in c[-1]] == []  # no pull
     assert not fake.state_file().exists()
     assert [r.kind for r in Store(fake.home).records()] == ["up", "down"]  # schema-valid
     assert output.strip().splitlines()[-1].startswith("ledger: p2-kernels instance 7835610")
@@ -171,3 +174,37 @@ def test_a_hung_run_is_killed_and_reaped_when_the_test_stops_early(fake: Fake) -
     assert _gone(ssh, group=False)
     assert proc.returncode == 130
     assert fake.calls_named("destroy") == [DESTROY]
+
+
+@pytest.mark.integration
+def test_run_all_on_an_image_without_rsync(
+    fake: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The instance's shell sees only tar and mkdir (nvidia/cuda images have no rsync): push,
+    run and pull all still work, through tar over ssh."""
+    import shutil
+
+    tools = tmp_path / "remote-bin"
+    tools.mkdir()
+    for tool in ("tar", "mkdir"):
+        found = shutil.which(tool)
+        assert found is not None
+        (tools / tool).symlink_to(found)
+    assert shutil.which("rsync", path=str(tools)) is None
+    remote_dir = tmp_path / "remote"
+    fake.write_toml(
+        PROJECT_TOML.replace('remote_dir = "/workspace/p2"', f'remote_dir = "{remote_dir}"')
+        .replace('setup = "bash gpu/setup.sh"', 'setup = "test -f gpu/vastai.toml"')
+        .replace(
+            'run = "bash gpu/run_all.sh"',
+            'run = "mkdir -p results && echo measured > results/out.txt"',
+        )
+    )
+    monkeypatch.setenv("FAKE_SSH_EXEC", "1")
+    monkeypatch.setenv("FAKE_SSH_REMOTE_PATH", str(tools))
+    result = fake.invoke(*RUN_ALL, "--yes")
+    assert result.exit_code == 0, result.output
+    assert (remote_dir / "gpu" / "vastai.toml").is_file()  # pushed and unpacked by tar
+    assert (fake.project / "results" / "out.txt").read_text() == "measured\n"  # pulled
+    assert "warning: results path 'profiles' did not come back" in result.output
+    assert fake.calls_named("copy") == []
