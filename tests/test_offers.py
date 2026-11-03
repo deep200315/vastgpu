@@ -81,9 +81,7 @@ def test_instance_both_field_names() -> None:
 def test_offer_problems() -> None:
     (good, pricey) = vastai.parse_offers(fixture("synthetic_offers_dph_total.json"))
     assert offer_problems(STAGE, good, max_dph=2.5) == []
-    assert offer_problems(STAGE, pricey, max_dph=2.5) == [
-        "$2.6000/h is above --max-dph $2.5000/h"
-    ]
+    assert offer_problems(STAGE, pricey, max_dph=2.5) == ["$2.6000/h is above --max-dph $2.5000/h"]
     small = good.model_copy(update={"gpu_ram": 40960, "gpu_name": "A100 PCIE", "cuda": 12.8})
     assert len(offer_problems(STAGE, small, max_dph=None)) == 3
 
