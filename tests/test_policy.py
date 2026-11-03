@@ -61,8 +61,8 @@ def test_every_fixture_file_is_in_the_fixture_register() -> None:
 
 @pytest.mark.integration
 def test_no_key_reaches_any_record(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
-    env_key = "canary-env-" + "7f3a9c2e4b1d6f80"
-    file_key = "canary-file-" + "0d5e8b2a9c4f7e13"
+    env_key = "canary-env-" + "7f3a9c2e4b1d6f80"  # pragma: allowlist secret (a fake key)
+    file_key = "canary-file-" + "0d5e8b2a9c4f7e13"  # pragma: allowlist secret (a fake key)
     monkeypatch.setenv("VAST_API_KEY", env_key)
     key_file = Path(fake.env["HOME"]) / ".config" / "vastai" / "vast_api_key"
     key_file.parent.mkdir(parents=True)
