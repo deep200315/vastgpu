@@ -13,7 +13,7 @@ A paired stage rents two vast.ai instances as one: a model box that serves on it
 and a runner that reaches it through an ssh tunnel, so several cheap GPUs can stand in for one
 expensive one. See "Paired stages" below.
 
-Version 0.12.1 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.12.2 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
@@ -31,7 +31,8 @@ first by every `up` and `run-all`, and an opt-in LaunchAgent that sweeps every 5
 Mac watchdog dies when the Mac restarts, 0.12.0 makes a rental survive a power cut on the Mac:
 the run is detached on the instance, and `vastgpu resume` carries a rental on from wherever its
 vastgpu stopped, 0.12.1 gives a pair's key to the model box through vast.ai and checks the
-runner's way in before anything heavy runs). A project that leaves `watchdog` out uses the in-instance watchdog, as on
+runner's way in before anything heavy runs, 0.12.2 pins a VM's ssh host key only once the VM has
+booted, as a VM's first boot can change it). A project that leaves `watchdog` out uses the in-instance watchdog, as on
 0.10.0; from 0.12.0 every run is detached, and `run-all` on a stage with a rental recorded
 resumes it instead of refusing.
 
@@ -220,6 +221,22 @@ docs.vast.ai virtual-machines page, read 2026-11-03).
 - `up` waits `VASTGPU_VM_BOOT_TIMEOUT_S` (2400 s) for running and `VASTGPU_VM_ARM_TIMEOUT_S`
   (1800 s) for the watchdog, twice the container defaults: VMs have "Slower creation and boot
   times" (no figures given).
+- **A VM's ssh host key is pinned only once it has booted.** A VM can answer ssh while it boots
+  with one host key and, once its first boot makes new ones (cloud-init), with another. E's
+  runner (2026-11-04, VM 59091621, pair attempt 3, $0.03) answered with one key, and its next
+  connection a minute later met another ("Host key for [76.71.171.67]:14370 has changed ... Host
+  key verification failed"), so the pair key's write failed. Attempt 2 on the same host first
+  answered after the change, and went through.
+
+  So for a VM, `up` (and `resume`) learns the host key in `known_hosts/<instance>.boot` while
+  polling the guest: `systemctl is-system-running` must say running or degraded, and
+  `cloud-init status` done, error or disabled where cloud-init exists. Exactly one change is
+  allowed there, with a warning naming both fingerprints; a second change is refused and the
+  instance destroyed. Once the guest says it has booted, the key moves to
+  `known_hosts/<instance>`, and every later connection checks it strictly (`accept-new` on a
+  recorded key refuses any change). A VM that answers but never says it booted within
+  `VASTGPU_VM_ARM_TIMEOUT_S` (at most 15 minutes) is pinned with a warning. Checking is never
+  turned off. A container pins its key at the first contact, as before.
 - A VM is SSH-only ("Currently only SSH is supported"); `push` and `pull` stream tar over ssh
   there as everywhere (`vastai copy` would refuse paths of a VM anyway: "copy between VM
   instances does not currently support subpaths", `cli/commands/storage.py:123-126`).
@@ -630,6 +647,7 @@ On each side of a paired stage, also:
 - `~/Library/LaunchAgents/local.vastgpu.sweep.plist` (outside `VASTGPU_HOME`): the sweep agent,
   only after `vastgpu sweep-agent install`.
 - `known_hosts/<instance>`: one ssh known_hosts file per instance (vast.ai reuses host:port pairs).
+  `known_hosts/<instance>.boot` holds a VM's key while it boots, until it is pinned.
 - `watchdog_api_key`: the owner's destroy-only key for VM watchdogs (mode 600; see "VM
   stages"). vastgpu only reads it, to hand it to a VM over ssh.
 
@@ -746,8 +764,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 123 unit,
-  152 integration, 10 e2e, 4 live, 29 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 133 unit,
+  159 integration, 10 e2e, 4 live, 30 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
@@ -778,6 +796,18 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   the tests check that) and a temp HOME: the plist's path and content, no key in it, reload,
   status and uninstall. An e2e test runs the plist's own command with only its own environment,
   as launchd would, and it sweeps.
+- **Host keys.** The fake ssh checks host keys as OpenSSH does, and a box can present a new one
+  on a given connection, as E's runner VM did while it booted. Tests:
+  - a VM whose key changes once while it boots is pinned to the new key after the boot, with a
+    warning naming both fingerprints;
+  - a change after the pin still fails ("Host key verification failed.") and leaves the pin as
+    it was;
+  - a second change while booting is refused and the instance destroyed;
+  - a VM that never says it booted is pinned after the wait;
+  - a container pins at its first contact, with no boot wait.
+  E's pair attempt 3 is replayed: it goes through with the boot wait, and fails as on the rental
+  without it. The fingerprints match `ssh-keygen -l`. The change is read from what ssh printed
+  on that rental (`tests/fixtures/recorded_ssh_host_key_changed.txt`).
 - **The pair key.** The fake model box lets in only keys attached through `vastai attach ssh`,
   as vast.ai's did on 2026-11-04. A pair attaches its key through vast.ai, never sends a
   private key to vast.ai, and runs the preflight on the runner before any push, setup or run.

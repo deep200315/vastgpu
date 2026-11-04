@@ -1,0 +1,9 @@
+...omeone could be eavesdropping on you right now (man-in-the-middle attack)!
+It is also possible that a host key has just been changed.
+The fingerprint for the ED25519 key sent by the remote host is
+SHA256:Bz60xZbR/xUzQAZDEB7OtgLLxnrGY2rrMjD6B3j4fvM.
+Please contact your system administrator.
+Add correct host key in ~/.vastgpu/known_hosts/59091621 to get rid of this message.
+Offending ED25519 key in ~/.vastgpu/known_hosts/59091621:1
+Host key for [76.71.171.67]:14370 has changed and you have requested strict checking.
+Host key verification failed.

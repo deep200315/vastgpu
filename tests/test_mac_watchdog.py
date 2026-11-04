@@ -23,7 +23,7 @@ from tests.test_pair import MODEL, PAIR_TOML, RUNNER, SCENARIO, runs
 from tests.test_pair import RUN_ALL as PAIR_RUN_ALL
 from tests.test_run_all import _running
 from tests.test_vm import UP, VM_TOML
-from vastgpu.core import mac_watchdog, vastai
+from vastgpu.core import mac_watchdog, rental, vastai
 from vastgpu.core.mac_watchdog import ProcessWatcher, Stopped, watch
 from vastgpu.core.store import Store
 from vastgpu.core.vastai import VastaiError
@@ -317,7 +317,9 @@ def test_up_needs_no_key_and_starts_the_watcher_at_create(mac: Fake) -> None:
     onstart = (mac.state / "onstart.sh").read_text()
     assert "Mac watchdog destroys it" in onstart and "CONTAINER_API_KEY" not in onstart
     remote = [c[-1] for c in mac.ssh_calls()]
-    assert remote == ["true"]  # SSH answers; nothing is armed, no key is handed over
+    # the VM's boot is waited out before its host key is pinned; then SSH answers. Nothing is
+    # armed and no key is handed over.
+    assert remote == [rental.BOOT_PROBE, "true"]
     assert not (mac.root / "remote-files").exists()
     assert mac.watcher.stops == []
 

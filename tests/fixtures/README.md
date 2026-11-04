@@ -15,6 +15,7 @@ and change its provenance to `recorded <date>`.
 
 | Fixture | vastai call | Shape source | Provenance |
 | --- | --- | --- | --- |
+| `recorded_ssh_host_key_changed.txt` | `ssh` (not vastai): its stderr when a pinned host key changed | OpenSSH's own message | recorded 2026-11-04: vastgpu 0.12.1 writing the pair key to E's runner VM 59091621 a minute after it first answered; the start was cut by vastgpu's 600-character tail, and the owner's home is redacted to `~` |
 | `synthetic_offers_dph_total.json` | `search offers --raw` | `cli/display.py:58-84`; API search-offers example (`dph_total`, `cuda_max_good`) | synthetic |
 | `synthetic_offers_vm.json` | `search offers --raw` with `vms_enabled=true` | `vms_enabled` in `cli/commands/offers.py:123` ("is the machine a VM instance"); one offer true, one false | synthetic |
 | `synthetic_offers_dph.json` | `search offers --raw` | CLI search-offers field table (`dph`, `cuda_vers`) | synthetic |

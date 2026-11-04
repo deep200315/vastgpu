@@ -1,5 +1,9 @@
 """ssh to the instance and git on this Mac, always with argument lists."""
 
+import base64
+import binascii
+import hashlib
+import re
 import shlex
 import subprocess
 import tarfile
@@ -23,6 +27,37 @@ def _ssh_options(known_hosts: Path) -> list[str]:
 
 def ssh_argv(host: str, port: int, known_hosts: Path, command: str) -> list[str]:
     return ["ssh", "-p", str(port), *_ssh_options(known_hosts), f"root@{host}", command]
+
+
+def fingerprints(known_hosts: Path) -> list[str]:
+    """The SHA256 fingerprints of the keys in a known_hosts file, as ssh prints them (the hash
+    of the key blob, base64 without padding). Lines that are not plain keys are skipped."""
+    found = []
+    text = known_hosts.read_text() if known_hosts.is_file() else ""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            blob = base64.b64decode(parts[2], validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+        found.append(f"SHA256:{digest}")
+    return found
+
+
+_CHANGED = re.compile(r"REMOTE HOST IDENTIFICATION HAS CHANGED|Host key for \S+ has changed")
+_SENT = re.compile(r"key sent by the remote host is\s+(SHA256:[A-Za-z0-9+/]+)")
+
+
+def changed_host_key(stderr: str) -> str | None:
+    """When ssh refused a host key that differs from the one recorded: the new key's
+    fingerprint ("unknown" if ssh did not print it); else None."""
+    if not _CHANGED.search(stderr):
+        return None
+    sent = _SENT.search(stderr)
+    return sent.group(1) if sent else "unknown"
 
 
 def _tail(text: str, limit: int = 600) -> str:

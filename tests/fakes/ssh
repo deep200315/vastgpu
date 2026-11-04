@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Fake `ssh` for tests. Appends argv to $FAKE_SSH_LOG; the last argument is the remote command.
 
-It knows which instance a call is for from its UserKnownHostsFile (known_hosts/<instance id>),
-and, like accept-new, writes a synthetic host key there on first contact. Per-instance answers
+It knows which instance a call is for from its UserKnownHostsFile (known_hosts/<instance id>, or
+<instance id>.boot while vastgpu learns a VM's key) and checks host keys as OpenSSH does: with
+accept-new it records the key the box presents on first contact and refuses any other later
+("REMOTE HOST IDENTIFICATION HAS CHANGED ... Host key verification failed.", exit 255). A box
+presents a synthetic key of its own, or the n-th of host_keys_by_id's keys (A, B or C, real
+ed25519 public keys) on its n-th connection, the last repeating: a VM whose first boot makes
+new keys. The boot probe (`systemctl is-system-running`) answers boot_by_id's n-th state
+(default running). Per-instance answers
 come from the fake vastai's scenario ($FAKE_VASTAI_SCENARIO), keyed by instance id:
 armed_by_id, deadline_by_id, exit_by_id, remote_files_by_id; tunnel_fails, authorize_fails and
 vm_needs_credentials (the watchdog arms only once instance_id and api_key were written) are
@@ -79,15 +85,61 @@ if "-N" in argv or "-O" in argv:  # the pair tunnel, opened or closed on the run
         sys.exit(255)
     sys.exit(0)
 
+HOST_KEYS = {  # public halves of throwaway keys made for this fake
+    "A": "AAAAC3NzaC1lZDI1NTE5AAAAIC02AGRLjOZcRTbQevWHaB5ZR2u7VHnccBTN1/C6XueO",  # pragma: allowlist secret
+    "B": "AAAAC3NzaC1lZDI1NTE5AAAAIKWA4G7DWFgvVUAZUfsP0YWr7OkT5gdWorrnr1/fKS87",  # pragma: allowlist secret
+    "C": "AAAAC3NzaC1lZDI1NTE5AAAAIHfqMkx1IU585yxodVE4yIOq8HVod9pN+mTrae9hj9Ko",  # pragma: allowlist secret
+}
+
+
+def nth(key: str, default: str) -> str:
+    """The instance's n-th entry of a per-instance list in the scenario (the last repeats),
+    counting this call."""
+    entries = scenario.get(key, {}).get(instance)
+    if not entries:
+        return default
+    counter = Path(os.environ["FAKE_VASTAI_STATE"]) / f"{key}-count-{instance}"
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    return str(entries[min(n, len(entries) - 1)])
+
+
+def fingerprint(blob_b64: str) -> str:
+    import base64
+    import hashlib
+
+    digest = hashlib.sha256(base64.b64decode(blob_b64)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
 known_hosts = option("UserKnownHostsFile")
-instance = Path(known_hosts).name if known_hosts else ""
+instance = Path(known_hosts).name.split(".")[0] if known_hosts else ""
 if known_hosts and option("StrictHostKeyChecking") == "accept-new":
     path = Path(known_hosts)
-    if not path.exists() or not path.read_text().strip():
-        host = next(a for a in argv if a.startswith("root@")).removeprefix("root@")
-        port = argv[argv.index("-p") + 1]
+    host = next(a for a in argv if a.startswith("root@")).removeprefix("root@")
+    port = argv[argv.index("-p") + 1]
+    named = nth("host_keys_by_id", "")
+    presented = HOST_KEYS[named] if named else f"AAAAC3NzaC1lZDI1NTE5synthetic{instance}"
+    recorded = path.read_text().split() if path.exists() else []
+    if not recorded:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"[{host}]:{port} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5synthetic{instance}\n")
+        path.write_text(f"[{host}]:{port} ssh-ed25519 {presented}\n")
+    elif presented not in recorded:
+        sys.stderr.write(
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n"
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
+            "IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n"
+            "The fingerprint for the ED25519 key sent by the remote host is\n"
+            f"{fingerprint(presented) if named else 'SHA256:synthetic'}.\n"
+            f"Offending ED25519 key in {path}:1\n"
+            f"Host key for [{host}]:{port} has changed and you have requested strict checking.\n"
+            "Host key verification failed.\n"
+        )
+        sys.exit(255)
+if "systemctl is-system-running" in command:
+    print(f"systemd {nth('boot_by_id', 'running')}")
+    sys.exit(0)
 
 if "vastgpu-watchdog armed" in command:
     armed = by_id("armed_by_id", os.environ.get("FAKE_SSH_ARMED", "0"))

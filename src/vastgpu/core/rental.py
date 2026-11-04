@@ -2,6 +2,7 @@
 
 import contextlib
 import fcntl
+import os
 import secrets
 import shlex
 import shutil
@@ -467,6 +468,8 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
         say(f"waiting: status {inst.status}")
         ctx.clock.sleep(poll)
 
+    if state.vm:
+        settle_host_key(ctx, state, arm_timeout)
     if state.watchdog == "mac":
         _wait_ssh(ctx, state, arm_timeout)
         state = _update(ctx, state, phase="up")
@@ -514,6 +517,97 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
         f"{state.max_hours:g} h. Next: push, run, pull, down."
     )
     return state
+
+
+# A VM can answer ssh while it boots with one host key and come back with another once its first
+# boot makes new ones (cloud-init): runner 59091621 (2026-11-04) answered ssh with one key, and
+# its next connection a minute later met another ("Host key for [76.71.171.67]:14370 has
+# changed"). So a VM's host key is learnt in a file of its own while it boots, one change is
+# allowed there (logged with both fingerprints), and the key is pinned for every later
+# connection only once the guest says it has booted. Checking is never turned off: accept-new
+# refuses any change but that one, before the pin and after it.
+BOOT_PROBE = (
+    "if command -v cloud-init >/dev/null 2>&1; then "
+    "echo \"cloud-init $(cloud-init status 2>/dev/null | sed -n 's/^status: //p')\"; fi; "
+    'echo "systemd $(systemctl is-system-running 2>/dev/null)"'
+)
+BOOT_SETTLE_S = 900.0  # at most this long for the boot to finish; then pin what answers
+
+
+def booted(out: str) -> tuple[bool, str]:
+    """Whether BOOT_PROBE's answer says the guest has booted: systemd running (or degraded: a
+    unit failed, the boot is over) and cloud-init, where there is one, finished."""
+    systemd = cloud = None
+    for line in out.splitlines():
+        word, _, rest = line.strip().partition(" ")
+        if word == "systemd":
+            systemd = rest.strip()
+        elif word == "cloud-init":
+            cloud = rest.strip()
+    done = (not systemd or systemd in ("running", "degraded")) and (
+        cloud is None or cloud in ("done", "error", "disabled")
+    )
+    return done, f"systemd {systemd or 'absent'}, cloud-init {cloud or 'absent'}"
+
+
+def settle_host_key(ctx: Ctx, state: InstanceState, budget: float) -> None:
+    """For a VM: learn its host key while it boots, allowing one change, and pin it once the
+    guest has booted (or after BOOT_SETTLE_S, if it answers but never says so)."""
+    pinned = ctx.known_hosts(state.instance_id)
+    learning = pinned.with_name(f"{state.instance_id}.boot")
+    pinned.unlink(missing_ok=True)  # nothing is trusted from before the boot finished
+    learning.unlink(missing_ok=True)
+    name = f"instance {state.instance_id}"
+    deadline = ctx.clock.monotonic() + min(budget, BOOT_SETTLE_S)
+    changed, answered, last = False, False, "no answer yet"
+    say("running; waiting for the VM to finish booting before pinning its host key")
+    while True:
+        try:
+            host, port = vastai.ssh_url(state.instance_id)
+            argv = remote.ssh_argv(host, port, learning, BOOT_PROBE)
+            code, out, err = remote.ssh_capture(argv, timeout=60)
+        except VastaiError as e:
+            code, out, err = 255, "", str(e)
+        new = remote.changed_host_key(err) if code != 0 else None
+        if new is not None:
+            old = ", ".join(remote.fingerprints(learning)) or "unknown"
+            if changed:
+                raise VastgpuError(
+                    f"{name}: its host key changed a second time while it booted ({old} -> "
+                    f"{new}); not trusting it"
+                )
+            changed = True
+            warn(
+                f"{name}: its host key changed while it booted ({old} -> {new}), as a VM's may "
+                f"once when its first boot makes new keys; trusting the new one"
+            )
+            learning.unlink(missing_ok=True)
+            continue
+        if code == 0:
+            answered = True
+            done, what = booted(out)
+            if done:
+                os.replace(learning, pinned)
+                say(f"VM booted ({what}); host key pinned: {_fp(pinned)}")
+                return
+            last = f"booting: {what}"
+        else:
+            last = f"ssh exited {code}: {err.strip()[-200:] or 'no message'}"
+        if ctx.clock.monotonic() > deadline:
+            if answered and learning.is_file():
+                os.replace(learning, pinned)
+                warn(
+                    f"{name}: not booted after {min(budget, BOOT_SETTLE_S):.0f}s ({last}); "
+                    f"pinning the host key it answers with now ({_fp(pinned)}); a later change "
+                    f"still fails"
+                )
+                return
+            raise VastgpuError(f"no SSH after {min(budget, BOOT_SETTLE_S):.0f}s ({last})")
+        ctx.clock.sleep(ctx.settings.poll_seconds)
+
+
+def _fp(known_hosts: Path) -> str:
+    return ", ".join(remote.fingerprints(known_hosts)) or "recorded"
 
 
 def _wait_ssh(ctx: Ctx, state: InstanceState, timeout: float) -> None:
