@@ -78,10 +78,16 @@ def sides(ctx: Ctx, name: str) -> Sides:
     return Sides(*get_pair(ctx.config, name))
 
 
-def tunnel_commands(host: str, ssh_port: int, port: int) -> tuple[str, str]:
-    """Shell for the runner: open the tunnel to the model box (installing an ssh client if the
-    image has none), and close it. It trusts only the host key this Mac recorded."""
-    options = " ".join(
+_INSTALL_SSH = (
+    "command -v ssh >/dev/null || { export DEBIAN_FRONTEND=noninteractive; "
+    "apt-get update -q && apt-get install -y -q --no-install-recommends openssh-client; }"
+)
+
+
+def _options(ssh_port: int) -> str:
+    """The runner's ssh options to the model box: the throwaway key alone, and only the host
+    key this Mac recorded."""
+    return " ".join(
         [
             f"-i {_DIR}/id_ed25519",
             f"-p {ssh_port}",
@@ -89,16 +95,23 @@ def tunnel_commands(host: str, ssh_port: int, port: int) -> tuple[str, str]:
             "-o IdentitiesOnly=yes",
             "-o StrictHostKeyChecking=yes",
             f"-o UserKnownHostsFile={_DIR}/known_hosts",
+        ]
+    )
+
+
+def tunnel_commands(host: str, ssh_port: int, port: int) -> tuple[str, str]:
+    """Shell for the runner: open the tunnel to the model box (installing an ssh client if the
+    image has none), and close it. It trusts only the host key this Mac recorded."""
+    options = " ".join(
+        [
+            _options(ssh_port),
             "-o ExitOnForwardFailure=yes",
             "-o ServerAliveInterval=30",
             "-o ServerAliveCountMax=4",
         ]
     )
     target = shlex.quote(f"root@{host}")
-    install = (
-        "command -v ssh >/dev/null || { export DEBIAN_FRONTEND=noninteractive; "
-        "apt-get update -q && apt-get install -y -q --no-install-recommends openssh-client; }"
-    )
+    install = _INSTALL_SSH
     up = (
         f"{install} && ssh -f -N -M -S {_DIR}/tunnel.ctl {options} "
         f"-L 127.0.0.1:{port}:127.0.0.1:{port} {target} && "
@@ -106,6 +119,85 @@ def tunnel_commands(host: str, ssh_port: int, port: int) -> tuple[str, str]:
     )
     down = f"ssh -S {_DIR}/tunnel.ctl -O exit {target} >/dev/null 2>&1 || true"
     return up, down
+
+
+AUTH_OK, PAIR_OK = "vastgpu-pair-auth-ok", "vastgpu-pair-ok"
+PREFLIGHT_TRIES = 12  # VASTGPU_POLL_SECONDS apart: vast.ai says a new key can take seconds
+
+
+def preflight_command(host: str, ssh_port: int, port: int) -> str:
+    """Shell for the runner, run right after both boxes are up: can it log in to the model box
+    with the pair key, and may it forward a port there? (`ssh -W` to the model's port: with
+    nothing listening yet, ssh says "connect failed"; a box that forbids forwarding says
+    "administratively prohibited".) Prints one line: vastgpu-pair-ok, auth-failed: <ssh's
+    last words> or forwarding-refused: <...>."""
+    options = f"{_options(ssh_port)} -o ConnectTimeout=20"
+    target = shlex.quote(f"root@{host}")
+    return (
+        f"{_INSTALL_SSH} >/dev/null 2>&1; "
+        f"out=$(ssh {options} {target} echo {AUTH_OK} 2>&1 < /dev/null); "
+        f'case "$out" in *{AUTH_OK}*) ;; '
+        f'*) echo "auth-failed: $(printf %s "$out" | tail -n 2 | tr "\\n" " ")"; exit 0 ;; esac; '
+        f"fwd=$(ssh {options} -W 127.0.0.1:{port} {target} 2>&1 >/dev/null < /dev/null); "
+        f'case "$fwd" in *"administratively prohibited"*) '
+        f'echo "forwarding-refused: $(printf %s "$fwd" | tail -n 1)"; exit 0 ;; esac; '
+        f"echo {PAIR_OK}"
+    )
+
+
+def _model_diagnostics() -> str:
+    """What the model box's sshd makes of keys, for a preflight that failed (no key contents)."""
+    return (
+        "echo '== ~ and ~/.ssh'; ls -ld ~ ~/.ssh ~/.ssh/authorized_keys 2>&1; "
+        "echo '== pair keys in ~/.ssh/authorized_keys'; "
+        "grep -c 'vastgpu-pair' ~/.ssh/authorized_keys 2>&1; "
+        "echo '== sshd settings'; grep -hiE "
+        "'^[[:space:]]*(AuthorizedKeys|StrictModes|AllowTcpForwarding|PubkeyAuthentication|"
+        "PermitRootLogin)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>&1; "
+        "echo '== sshd'; ps -eo args 2>/dev/null | grep -E '[s]shd' | head -n 5"
+    )
+
+
+def preflight(ctx: Ctx, model: InstanceState, runner: InstanceState, port: int) -> None:
+    """Before anything heavy runs on either box: the runner logs in to the model box with the
+    pair key and may forward a port there. A refused login is retried (a key vast.ai attached
+    can take seconds to reach the box); then, or at once for refused forwarding, the model
+    box's ssh setup is saved to logs/ and this raises."""
+    host, ssh_port = vastai.ssh_url(model.instance_id)
+    command = preflight_command(host, ssh_port, port)
+    last = "no answer"
+    for attempt in range(1, PREFLIGHT_TRIES + 1):
+        code, out, err = remote.ssh_capture(ctx.ssh(runner, command), timeout=180)
+        lines = [line for line in out.splitlines() if line.strip()]
+        answer = lines[-1].strip() if lines else ""
+        if code == 0 and answer == PAIR_OK:
+            say(
+                f"pair preflight: the runner (instance {runner.instance_id}) logs in to the model "
+                f"box (instance {model.instance_id}) with the pair key and may forward port {port}"
+            )
+            return
+        last = answer or f"ssh to the runner exited {code}: {err.strip()[-200:] or 'no message'}"
+        if answer.startswith("forwarding-refused"):
+            break
+        if attempt < PREFLIGHT_TRIES:
+            ctx.clock.sleep(ctx.settings.poll_seconds)
+    stamp = f"{ctx.clock.now():%Y%m%dT%H%M%SZ}"
+    path = ctx.store.logs_dir / f"{model.label}-{model.instance_id}-pair-preflight-{stamp}.log"
+    try:
+        dcode, dout, derr = remote.ssh_capture(ctx.ssh(model, _model_diagnostics()), timeout=90)
+        text = dout + (f"\n== ssh exit {dcode}\n{derr}" if dcode or derr.strip() else "")
+    except VastgpuError as e:
+        text = f"could not collect diagnostics: {e}"
+    ctx.store.ensure()
+    path.write_text(f"pair preflight failed: {last}\n\n{text}")
+    for line in text.strip().splitlines()[-30:]:
+        warn(f"  | {line}")
+    raise VastgpuError(
+        f"pair preflight: the runner (instance {runner.instance_id}) cannot use the model box "
+        f"(instance {model.instance_id}, {host}:{ssh_port}) with the pair key: "
+        f"{last.strip().rstrip('.')}. Nothing "
+        f"heavy ran on either box. The model box's ssh setup: {path}"
+    )
 
 
 def pair_env(pair: PairStage, label: str, me: InstanceState, peer: InstanceState) -> dict[str, str]:
@@ -194,8 +286,15 @@ def _model_host_keys(ctx: Ctx, model: InstanceState) -> bytes:
 
 def _connect(ctx: Ctx, model: InstanceState, runner: InstanceState, key: Path) -> None:
     """Authorise the throwaway key on the model box; give the runner the private key and the
-    model box's host keys. The private key travels on ssh's stdin, never a command line."""
+    model box's host keys. The private key travels on ssh's stdin, never a command line.
+
+    The public key goes to the model box through vast.ai (`vastai attach ssh`), the way vast.ai
+    lets a key into an instance. On 2026-11-04 a key appended to ~/.ssh/authorized_keys by
+    hand was refused there (the runner's tunnel: "Permission denied (publickey)" after 12
+    minutes of setup) while the keys vast.ai manages worked. It is still appended too, for an
+    image whose sshd reads the file; the preflight checks that one of them works."""
     public = key.with_suffix(".pub").read_text().strip()
+    vastai.attach_ssh(model.instance_id, public)
     append = (
         f"umask 077 && mkdir -p ~/.ssh && printf '%s\\n' {shlex.quote(public)} "
         ">> ~/.ssh/authorized_keys"
@@ -210,8 +309,8 @@ def _connect(ctx: Ctx, model: InstanceState, runner: InstanceState, key: Path) -
     remote.ssh_write(base, key.read_bytes(), f"{REMOTE_DIR}/id_ed25519")
     remote.ssh_write(base, _model_host_keys(ctx, model), f"{REMOTE_DIR}/known_hosts")
     say(
-        f"pair key: authorised on the model box (instance {model.instance_id}), private half "
-        f"on the runner (instance {runner.instance_id}) only"
+        f"pair key: attached to the model box (instance {model.instance_id}) through vast.ai, "
+        f"private half on the runner (instance {runner.instance_id}) only"
     )
 
 
@@ -237,18 +336,21 @@ def drive(ctx: Ctx, s: Sides, label: str) -> int:
         state = ctx.require_state(ctx.label(side.name))
         if state.phase == "created":
             bring_up_or_diagnose(ctx, state)
+    model, runner = _states(ctx, s)
+    if runner.phase in ("up", "pushed"):  # the runner's run has not started: check the link
+        if not runner.pair_connected:
+            ctx.store.ensure()
+            folder = Path(tempfile.mkdtemp(prefix=f"pair-{label}-", dir=ctx.store.tmp_dir))
+            try:  # the key leaves this Mac as soon as both boxes have their half
+                _connect(ctx, model, runner, _keypair(ctx, folder, label))
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+            runner = runner.model_copy(update={"pair_connected": True})
+            ctx.store.write_state(runner)
+        preflight(ctx, model, runner, s.stage.pair.port)
     for side in (s.model, s.runner):
         if ctx.require_state(ctx.label(side.name)).phase == "up":
             push(ctx, side.name)
-    model, runner = _states(ctx, s)
-    if runner.phase == "pushed" and not runner.pair_connected:
-        ctx.store.ensure()
-        folder = Path(tempfile.mkdtemp(prefix=f"pair-{label}-", dir=ctx.store.tmp_dir))
-        try:  # the key leaves this Mac as soon as both boxes have their half
-            _connect(ctx, model, runner, _keypair(ctx, folder, label))
-        finally:
-            shutil.rmtree(folder, ignore_errors=True)
-        ctx.store.write_state(runner.model_copy(update={"pair_connected": True}))
     model, runner = _states(ctx, s)
     if model.phase in ("pushed", "running"):
         say(f"model side: setup and run on instance {model.instance_id}")

@@ -24,6 +24,9 @@ Scenario keys (all optional):
   search_sample_seed  each search keeps a pseudo-random half of the offers (seeded by this and
                   the call count), as vast.ai's searches return a different sample every time
   create_rejects  offer ids create refuses with synthetic_error_offer_gone.json (400)
+  attach_refuses  `attach ssh` answers {'success': False, ...}
+`attach ssh <id> <key>` appends the key to $FAKE_VASTAI_STATE/attached-<id>, which the fake ssh
+reads: like vast.ai's boxes (2026-11-04), a fake model box lets in only keys attached this way.
 """
 
 import json
@@ -118,6 +121,13 @@ elif command == "destroy instance":
     (state / "destroyed").write_text(args[2])
     (state / f"destroyed-{args[2]}").write_text(args[2])
     # vastai 1.10.0 prints nothing here with --raw (instances.py:248).
+elif command == "attach ssh":
+    if scenario.get("attach_refuses"):
+        print("{'success': False, 'msg': 'synthetic refusal'}")
+    else:
+        with (state / f"attached-{args[2]}").open("a") as keys:
+            keys.write(args[3] + "\n")
+        print("{'success': True, 'msg': 'synthetic: ssh key attached'}")
 elif command == "show instances":
     emit(scenario["show_instances"])
 elif command == "show invoices":

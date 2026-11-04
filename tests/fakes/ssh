@@ -12,6 +12,13 @@ flags.
   when tunnel_fails; closing it (`-O exit`) exits 0
 - the watchdog probe prints armed, waiting or not-armed for $FAKE_SSH_ARMED 0 (default), 1 or
   "not" (the watchdog logged NOT ARMED)
+- the pair preflight (run on the runner) answers as the runner would: vastgpu-pair-ok when the
+  model box it names (by the scenario's ssh_url_by_id) has the public half of the key the runner
+  got attached through `vastai attach ssh` (the fake vastai's attached-<id>); else
+  "auth-failed: root@<host>: Permission denied (publickey)." pair_auth "refuse" always refuses,
+  "after:N" refuses the first N preflights; pair_forwarding "prohibited" answers
+  forwarding-refused
+- the model box's pair diagnostics print a synthetic sshd setup
 - the deadline probe prints deadline_utc=<deadline_by_id, else 2026-11-03T12:00:00Z>
 - the diagnostics command (`echo '== /var/log/vastgpu-watchdog.log ...`) prints a synthetic
   watchdog log, df and tool list
@@ -89,6 +96,42 @@ if "vastgpu-watchdog armed" in command:
         if not ((got / "instance_id").is_file() and (got / "api_key").is_file()):
             armed = "1"
     print({"0": "armed", "1": "waiting", "not": "not-armed"}[armed])
+    sys.exit(0)
+if "vastgpu-pair-auth-ok" in command:
+    import re
+    import subprocess as sp
+
+    m = re.search(r"-p (\d+) .*? root@([A-Za-z0-9.-]+)", command)
+    assert m is not None, command
+    url = f"ssh://root@{m.group(2)}:{m.group(1)}"
+    model = next((i for i, u in scenario.get("ssh_url_by_id", {}).items() if u == url), "")
+    counter = Path(os.environ["FAKE_VASTAI_STATE"]) / "preflights"
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    mode = str(scenario.get("pair_auth", "attached"))
+    ok = mode != "refuse" and not (mode.startswith("after:") and n < int(mode.split(":")[1]))
+    if ok:
+        private = Path(os.environ.get("FAKE_SSH_FILES", "/nonexistent")) / instance / "id_ed25519"
+        attached = Path(os.environ["FAKE_VASTAI_STATE"]) / f"attached-{model}"
+        if private.is_file() and attached.is_file():
+            private.chmod(0o600)  # the real one is written with umask 077; ssh-keygen insists
+            public = sp.run(["ssh-keygen", "-y", "-f", str(private)], capture_output=True,
+                            text=True, check=True).stdout.split()[1]
+            ok = any(public in line for line in attached.read_text().splitlines())
+        else:
+            ok = False
+    if not ok:
+        print(f"auth-failed: root@{m.group(2)}: Permission denied (publickey).")
+    elif scenario.get("pair_forwarding") == "prohibited":
+        print("forwarding-refused: channel 0: open failed: administratively prohibited: open failed")
+    else:
+        print("vastgpu-pair-ok")
+    sys.exit(0)
+if "== pair keys in ~/.ssh/authorized_keys" in command:
+    print("== ~ and ~/.ssh\ndrwx------ 1 root root 4096 Nov  4 10:00 /root\n"
+          "== pair keys in ~/.ssh/authorized_keys\n1\n"
+          "== sshd settings\nAuthorizedKeysFile /etc/ssh/vast_authorized_keys (synthetic)\n"
+          "== sshd\nsshd: /usr/sbin/sshd -D [listener] (synthetic)")
     sys.exit(0)
 if "deadline_utc=" in command:
     print("deadline_utc=" + by_id("deadline_by_id", "2026-11-03T12:00:00Z"))

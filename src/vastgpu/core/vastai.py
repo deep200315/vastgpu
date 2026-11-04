@@ -216,6 +216,20 @@ def destroy_instance(instance_id: int) -> None:
         _model(DestroyResult, _json(out, "destroy instance"), "destroy instance")
 
 
+def attach_ssh(instance_id: int, public_key: str) -> None:
+    """`vastai attach ssh <id> <public key>`: vast.ai's own way to let a key into one instance
+    (POST /instances/<id>/ssh/, api/keys.py:69-81). A key appended to the instance's
+    ~/.ssh/authorized_keys by hand was refused there (2026-11-04, a vllm/vllm-openai container),
+    while the keys vast.ai manages worked. Only a public key ever goes on this command line: the
+    CLI itself refuses a private one (cli/util.py:314-333). It prints the API's answer as a
+    Python dict, --raw or not (cli/commands/keys.py:200-207), so only a refusal is checked."""
+    if "PRIVATE KEY" in public_key or not public_key.startswith("ssh-"):
+        raise VastgpuError("attach_ssh takes one public key line")
+    out = call(["attach", "ssh", str(instance_id), public_key.strip()])
+    if re.search(r"""['"]success['"]:\s*False""", out.stdout):
+        raise VastaiError(f"vastai attach ssh: vast.ai refused the key: {_tail(out.stdout)}")
+
+
 def list_instances() -> int:
     """Read-only `vastai show instances --raw`: a flat JSON list (instances.py:1060-1063)."""
     data = _json(call(["show", "instances"]), "show instances")

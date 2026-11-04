@@ -15,7 +15,7 @@ import pytest
 from tests.conftest import INSTANCE_ID, PROJECT_TOML, WATCHDOG_KEY, Fake
 from tests.test_run_all import _running
 from vastgpu.core import remote_run
-from vastgpu.core.pair import pair_env, tunnel_commands
+from vastgpu.core.pair import PREFLIGHT_TRIES, pair_env, preflight_command, tunnel_commands
 from vastgpu.core.project import get_stage
 from vastgpu.core.store import Store
 from vastgpu.core.vastai import VastgpuError
@@ -420,3 +420,148 @@ def test_the_cost_cap_counts_expected_bandwidth(pair: Fake) -> None:
     assert "+ about $0.40 expected bandwidth = $5.65, --max-cost $5.50" in capped.output
     assert "could cost up to $5.65, above --max-cost $5.50" in capped.output
     assert pair.calls_named("create") == []
+
+
+# The pair key and its preflight (0.12.1) ---------------------------------------------------------
+# 2026-11-04, E's pair: the runner's tunnel was refused ("Permission denied (publickey)") by the
+# model box after 12 minutes of setup. 0.12.0 appended the throwaway key to the model box's
+# ~/.ssh/authorized_keys by hand; vast.ai's box let in only the keys vast.ai manages. The fake
+# model box does the same: it lets in only keys attached through `vastai attach ssh`.
+
+
+def preflights(fake: Fake) -> list[list[str]]:
+    return [c for c in fake.ssh_calls() if "vastgpu-pair-auth-ok" in c[-1]]
+
+
+def heavy(fake: Fake) -> list[str]:
+    """Every push, and every run started, on either box."""
+    return [c[-1] for c in fake.ssh_calls()
+            if "tar -xf - -C" in c[-1] or remote_run.launched(c[-1])]  # fmt: skip
+
+
+@pytest.mark.integration
+def test_the_pair_key_goes_through_vast_ai_and_is_checked_before_anything_heavy(
+    pair: Fake,
+) -> None:
+    result = pair.invoke(*RUN_ALL, "--yes")
+    assert result.exit_code == 0, result.output
+    (attach,) = pair.calls_named("attach", "ssh")
+    assert attach[2] == str(MODEL) and attach[3].startswith("ssh-ed25519 ")
+    assert "vastgpu-pair p2-tbench" in attach[3]
+    assert not any("PRIVATE KEY" in a for c in pair.vastai_calls() for a in c)
+    assert "the runner (instance 7835611) logs in to the model box (instance 7835610) with the " \
+        "pair key and may forward port 8000" in " ".join(result.output.split())  # fmt: skip
+    calls = [c[-1] for c in pair.ssh_calls()]
+    first_heavy = min(calls.index(h) for h in heavy(pair))
+    (check,) = preflights(pair)
+    assert calls.index(check[-1]) < first_heavy  # before any push, setup or run
+    assert Path(next(a for a in check if a.startswith("UserKnownHostsFile="))).name == str(RUNNER)
+
+
+@pytest.mark.integration
+def test_a_key_the_model_box_does_not_take_fails_in_the_preflight_not_after_setup(
+    pair: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The regression: 0.12.0 only appended the key by hand. The pair now stops at the
+    preflight, before any push, setup or run, with the model box's ssh setup saved."""
+    monkeypatch.setattr("vastgpu.core.vastai.attach_ssh", lambda instance_id, key: None)
+    result = pair.invoke(*RUN_ALL, "--yes")
+    assert result.exit_code == 1
+    out = " ".join(result.output.split())
+    assert (
+        "pair preflight: the runner (instance 7835611) cannot use the model box (instance "
+        "7835610, ssh2281.vast.ai:10882) with the pair key: auth-failed: root@ssh2281.vast.ai: "
+        "Permission denied (publickey). Nothing heavy ran on either box." in out
+    )
+    assert len(preflights(pair)) == PREFLIGHT_TRIES
+    assert heavy(pair) == []
+    (log,) = (pair.home / "logs").glob(f"p2-model-{MODEL}-pair-preflight-*.log")
+    assert "AuthorizedKeysFile" in log.read_text() and "| == sshd settings" in result.output
+    assert sorted(destroyed(pair)) == [MODEL, RUNNER]
+    assert [r["kind"] for r in pair.ledger_lines()].count("down") == 2
+
+
+@pytest.mark.integration
+def test_a_key_still_on_its_way_is_retried(pair: Fake) -> None:
+    pair.scenario(**SCENARIO, pair_auth="after:2")  # vast.ai: "try again after a few seconds"
+    sleeps = len(pair.clock.sleeps)
+    result = pair.invoke(*RUN_ALL, "--yes")
+    assert result.exit_code == 0, result.output
+    assert len(preflights(pair)) == 3
+    assert pair.clock.sleeps[sleeps:].count(10) >= 2
+
+
+@pytest.mark.integration
+def test_a_model_box_that_forbids_forwarding_fails_at_once(pair: Fake) -> None:
+    pair.scenario(**SCENARIO, pair_forwarding="prohibited")
+    result = pair.invoke(*RUN_ALL, "--yes")
+    assert result.exit_code == 1
+    assert "forwarding-refused: channel 0: open failed: administratively prohibited" in (
+        " ".join(result.output.split())
+    )
+    assert len(preflights(pair)) == 1 and heavy(pair) == []
+
+
+@pytest.mark.integration
+def test_a_key_vast_ai_refuses_to_attach_destroys_both(pair: Fake) -> None:
+    pair.scenario(**SCENARIO, attach_refuses=True)
+    result = pair.invoke(*RUN_ALL, "--yes")
+    assert result.exit_code == 1
+    assert "vastai attach ssh: vast.ai refused the key" in result.output
+    assert preflights(pair) == [] and heavy(pair) == []
+    assert sorted(destroyed(pair)) == [MODEL, RUNNER]
+
+
+SSH_STUB = """#!/bin/bash
+# ssh as the runner would see it from a vast.ai model box: its banner, then the answer.
+echo "Welcome to vast.ai. If authentication fails, try again after a few seconds." >&2
+case " $* " in
+  *" -W "*)
+    if [ "$STUB_FWD" = prohibited ]; then
+      echo "channel 0: open failed: administratively prohibited: open failed" >&2
+    else
+      echo "channel 0: open failed: connect failed: Connection refused" >&2
+      echo "stdio forwarding failed" >&2
+    fi
+    exit 255 ;;
+esac
+if [ "$STUB_AUTH" = deny ]; then
+  echo "root@ssh2281.vast.ai: Permission denied (publickey)." >&2
+  exit 255
+fi
+echo "${@: -1}" | sed 's/^echo //'
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("auth", "fwd", "answer"),
+    [
+        ("ok", "", "vastgpu-pair-ok"),
+        ("deny", "",
+         "auth-failed: Have fun! root@ssh2281.vast.ai: Permission denied (publickey). "),
+        ("ok", "prohibited", "forwarding-refused: channel 0: open failed: administratively "
+         "prohibited: open failed"),
+    ],
+)  # fmt: skip
+def test_the_preflight_script_reads_what_ssh_says(
+    tmp_path: Path, auth: str, fwd: str, answer: str
+) -> None:
+    """The runner's preflight shell, run by bash with an `ssh` that answers as a vast.ai model
+    box did: with nothing on the model's port yet, "connect failed" is fine; a refused login
+    and a box that forbids forwarding are not."""
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "ssh").write_text(SSH_STUB.replace(
+        'echo "Welcome to vast.ai. If authentication fails, try again after a few seconds." >&2',
+        'echo "Welcome to vast.ai. If authentication fails, try again after a few seconds." >&2\n'
+        'echo "Have fun!" >&2'))  # fmt: skip
+    (stub / "ssh").chmod(0o755)
+    env = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(tmp_path), "STUB_AUTH": auth,
+           "STUB_FWD": fwd}  # fmt: skip
+    proc = subprocess.run(
+        ["bash", "-c", preflight_command("ssh2281.vast.ai", 10882, 8000)],
+        env=env, capture_output=True, text=True, timeout=30,
+    )  # fmt: skip
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == answer.strip()

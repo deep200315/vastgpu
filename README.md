@@ -13,7 +13,7 @@ A paired stage rents two vast.ai instances as one: a model box that serves on it
 and a runner that reaches it through an ssh tunnel, so several cheap GPUs can stand in for one
 expensive one. See "Paired stages" below.
 
-Version 0.12.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.12.1 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
@@ -30,7 +30,8 @@ version, 0.11.0 lets a VM stage be watched from the owner's Mac instead, with `w
 first by every `up` and `run-all`, and an opt-in LaunchAgent that sweeps every 5 minutes, since a
 Mac watchdog dies when the Mac restarts, 0.12.0 makes a rental survive a power cut on the Mac:
 the run is detached on the instance, and `vastgpu resume` carries a rental on from wherever its
-vastgpu stopped). A project that leaves `watchdog` out uses the in-instance watchdog, as on
+vastgpu stopped, 0.12.1 gives a pair's key to the model box through vast.ai and checks the
+runner's way in before anything heavy runs). A project that leaves `watchdog` out uses the in-instance watchdog, as on
 0.10.0; from 0.12.0 every run is detached, and `run-all` on a stage with a rental recorded
 resumes it instead of refusing.
 
@@ -533,11 +534,26 @@ pair = { model = "tbench-model", runner = "tbench-runner", port = 8000 }
    side with `watchdog = "mac"` starts its Mac watchdog at create and waits only for SSH). If
    either fails (vast.ai refuses the create, a dead status, a watchdog that does not arm), both
    are destroyed at once, with diagnostics from the side that failed.
-3. Pushes the code to both, then makes a throwaway ed25519 keypair in a private temp folder
-   (`$VASTGPU_HOME/tmp/pair-*`; never the owner's key). Its public half is appended to the
-   model box's `~/.ssh/authorized_keys`. Its private half, and the model box's host key as this
-   Mac's ssh recorded it, go to the runner's `~/.vastgpu-pair/` (mode 600, over ssh's stdin,
-   never on a command line). The local folder is deleted as soon as both have their half.
+3. As soon as both are up, before anything heavy, makes a throwaway ed25519 keypair in a
+   private temp folder (`$VASTGPU_HOME/tmp/pair-*`; never the owner's key). Its public half goes
+   to the model box through vast.ai (`vastai attach ssh <model> <public key>`) and is also
+   appended to its `~/.ssh/authorized_keys`. Its private half, and the model box's host key as
+   this Mac's ssh recorded it, go to the runner's `~/.vastgpu-pair/` (mode 600, over ssh's
+   stdin, never on a command line). The local folder is deleted as soon as both have their half.
+   Then the **pair preflight**: the runner logs in to the model box with that key, and asks to
+   forward to the model's port (`ssh -W 127.0.0.1:<port>`). With nothing listening yet, "connect
+   failed" is the expected answer; "administratively prohibited" means the box forbids the
+   tunnel. A refused login is retried 12 times, `VASTGPU_POLL_SECONDS` apart, as vast.ai says a
+   new key can take seconds to arrive. If it never works, the model box's ssh setup (who owns
+   `~` and `~/.ssh`, whether the pair key is in `authorized_keys`, sshd's `AuthorizedKeys*`,
+   `StrictModes` and `AllowTcpForwarding` settings, no key contents) is saved to
+   `logs/<label>-<instance>-pair-preflight-<time>.log`. Both are then destroyed within about two
+   minutes of being up, not after the setup. Then it pushes the code to both.
+   On 2026-11-04 this cost 12 minutes and $0.32. 0.12.0 only appended the key by hand, and
+   vast.ai's model box (`vllm/vllm-openai`, Czechia) refused it: the runner's tunnel got "Permission
+   denied (publickey)" after its whole setup. The owner's own keys, which vast.ai manages,
+   worked on the same box throughout. vast.ai's docs do not say why a key written by hand is
+   refused; the preflight log names the reason the next time one is.
 4. Runs the model side's `setup` and `run`. Its `run` must start the server in the background,
    bound to 127.0.0.1, and exit 0 once it serves; any other exit stops the pair there.
 5. Runs the runner side's `setup`, then opens the tunnel on the runner: `ssh -f -N -M -L
@@ -608,6 +624,8 @@ On each side of a paired stage, also:
   exit code.
 - `logs/<label>-<instance>-mac-watchdog.log`: a Mac watchdog's steps, timestamped.
 - `logs/sweep.log` and `logs/sweep-agent.log`: what each sweep did, and the agent's output.
+- `logs/<label>-<instance>-pair-preflight-<time>.log`: the model box's ssh setup, when a pair's
+  preflight failed.
 - `sweep.lock`: one sweep at a time.
 - `~/Library/LaunchAgents/local.vastgpu.sweep.plist` (outside `VASTGPU_HOME`): the sweep agent,
   only after `vastgpu sweep-agent install`.
@@ -729,7 +747,7 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
   stops at collection otherwise), and `contract` is added on top. `make test-counts`: 123 unit,
-  144 integration, 10 e2e, 4 live, 29 contract.
+  152 integration, 10 e2e, 4 live, 29 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
@@ -760,6 +778,14 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   the tests check that) and a temp HOME: the plist's path and content, no key in it, reload,
   status and uninstall. An e2e test runs the plist's own command with only its own environment,
   as launchd would, and it sweeps.
+- **The pair key.** The fake model box lets in only keys attached through `vastai attach ssh`,
+  as vast.ai's did on 2026-11-04. A pair attaches its key through vast.ai, never sends a
+  private key to vast.ai, and runs the preflight on the runner before any push, setup or run.
+  The regression test drops the attach, as 0.12.0 did: the pair then stops at the preflight
+  after 12 tries, with nothing heavy run, the model box's ssh setup saved and both destroyed.
+  A key that arrives late is retried; a box that forbids forwarding fails at once; a key
+  vast.ai refuses to attach destroys both. The preflight's own shell runs under bash against
+  an `ssh` that answers with vast.ai's banner: a login, a refusal, and refused forwarding.
 - **Power cuts.** The detached run's own scripts run for real under bash on this machine (the
   "ssh" is `bash -c`): a finished run's exit code and log, a run polled while it goes on (each
   log byte once), one whose process was killed without an exit code (crashed), one the instance
