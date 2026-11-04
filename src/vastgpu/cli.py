@@ -10,7 +10,17 @@ from typing import Annotated, NoReturn
 import typer
 
 from vastgpu.config import Settings
-from vastgpu.core import billing, kaggle, kaggle_run, pair, rental, vastai, watchdog
+from vastgpu.core import (
+    billing,
+    kaggle,
+    kaggle_run,
+    pair,
+    rental,
+    sweep_agent,
+    vastai,
+    watchdog,
+)
+from vastgpu.core import sweep as sweeping
 from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.mac_watchdog import ProcessWatcher, Watcher
 from vastgpu.core.project import (
@@ -102,6 +112,29 @@ def _guard[T](fn: Callable[[], T]) -> T:
         return fn()
     except VastgpuError as e:
         fail(str(e))
+
+
+def _sweep(quiet: bool) -> sweeping.Report:
+    settings = Settings()
+    return sweeping.sweep(
+        Store(settings.home), settings, CLOCK, sweeping.VastaiClient(), WATCHER, quiet=quiet
+    )
+
+
+def _sweep_first() -> None:
+    """`up` and `run-all` first destroy every rental past its deadline: a Mac watchdog dies
+    when the Mac restarts. Its problems are warnings; the new rental goes ahead."""
+    try:
+        report = _sweep(quiet=True)
+    except VastgpuError as e:
+        typer.echo(f"warning: the sweep failed: {e}; run `vastgpu sweep`", err=True)
+        return
+    if not report.ok:
+        typer.echo(
+            "warning: the sweep left a rental past its deadline that may still bill (above); "
+            "run `vastgpu sweep` again",
+            err=True,
+        )
 
 
 @app.command()
@@ -284,7 +317,9 @@ def up(
     max_hours: MaxHoursOpt = None,
     yes: YesOpt = False,
 ) -> None:
-    """Rent one instance for a stage (a purchase: needs --yes): --offer ID, or --cheapest."""
+    """Rent one instance for a stage (a purchase: needs --yes): --offer ID, or --cheapest.
+    Sweeps first."""
+    _sweep_first()
     c = _ctx(ctx)
     _guard(lambda: rental.up(c, stage, offer, max_dph, max_hours, yes, cheapest))
 
@@ -366,7 +401,8 @@ def run_all(
 ) -> None:
     """vast.ai: up, push, run, pull, then down on every exit path (needs --max-dph, and --offer
     or --cheapest). Paired: both sides, each the cheapest under its own max-dph, within
-    --max-cost. Kaggle: push, wait for the kernel, pull."""
+    --max-cost. Kaggle: push, wait for the kernel, pull. Sweeps first."""
+    _sweep_first()
     c = _ctx(ctx)
     pair_opts = (model_max_dph, runner_max_dph, max_cost)
     if _is_pair(c, stage):
@@ -395,6 +431,62 @@ def run_all(
     raise typer.Exit(
         _guard(lambda: rental.run_all(c, stage, offer, max_dph, max_hours, yes, cheapest))
     )
+
+
+@app.command()
+def sweep(
+    quiet: Annotated[
+        bool, typer.Option("--quiet", help="Say nothing when nothing is due (the agent).")
+    ] = False,
+) -> None:
+    """Destroy every recorded rental past its deadline, of any project (a Mac watchdog dies
+    when the Mac restarts), and close it in the ledger. Exit 1 if one is not confirmed gone."""
+    raise typer.Exit(0 if _guard(lambda: _sweep(quiet)).ok else 1)
+
+
+agent_app = typer.Typer(
+    no_args_is_help=True,
+    help="The opt-in LaunchAgent that runs `vastgpu sweep` at login and every 5 minutes.",
+)
+app.add_typer(agent_app, name="sweep-agent")
+
+
+@agent_app.command("install")
+def agent_install() -> None:
+    """Write ~/Library/LaunchAgents/local.vastgpu.sweep.plist and load it (persistent: only
+    when the owner asks)."""
+    store = Store(Settings().home)
+    path = _guard(lambda: sweep_agent.install(store))
+    typer.echo(
+        f"installed {path}: `vastgpu sweep` runs now, at every login and every "
+        f"{sweep_agent.INTERVAL_S // 60} minutes; log: {store.logs_dir / sweep_agent.LOG_NAME}"
+    )
+    if not sweep_agent.key_file_ready():
+        typer.echo(
+            "warning: vastai's key file is missing or empty, and the agent cannot see "
+            "VAST_API_KEY: run `vastai set api-key <key>` in your own terminal",
+            err=True,
+        )
+
+
+@agent_app.command("uninstall")
+def agent_uninstall() -> None:
+    """Unload the agent and delete its plist."""
+    removed = _guard(sweep_agent.uninstall)
+    typer.echo(
+        f"removed {sweep_agent.plist_path()}" if removed else "the sweep agent was not installed"
+    )
+
+
+@agent_app.command("status")
+def agent_status() -> None:
+    """Whether the agent is installed and loaded, its last exit code and its log."""
+    s = _guard(lambda: sweep_agent.status(Store(Settings().home)))
+    typer.echo(f"plist:  {s.path} ({'installed' if s.installed else 'not installed'})")
+    typer.echo(f"loaded: {'yes' if s.loaded else 'no'}")
+    if s.last_exit is not None:
+        typer.echo(f"last exit code: {s.last_exit}")
+    typer.echo(f"log:    {s.log}")
 
 
 @app.command()

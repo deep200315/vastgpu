@@ -84,11 +84,14 @@ class VastaiClient:
 
 
 class Watcher(Protocol):
-    """What rental needs: start one for a new instance (its pid), and stop it after a down."""
+    """What rental needs: start one for a new instance (its pid), and stop it after a down;
+    the sweep asks whether one still runs."""
 
     def start(self, store: Store, state: InstanceState, deadline: datetime) -> int: ...
 
     def stop(self, state: InstanceState) -> bool: ...
+
+    def running(self, state: InstanceState) -> bool: ...
 
 
 def utc(when: datetime) -> str:
@@ -347,6 +350,11 @@ class ProcessWatcher:
                 )
             time.sleep(0.05)
         return proc.pid
+
+    def running(self, state: InstanceState) -> bool:
+        """The state's watcher still runs (a reboot ends it)."""
+        pid = state.watchdog_pid
+        return pid is not None and is_watcher(pid, state.instance_id) and _alive(pid)
 
     def stop(self, state: InstanceState) -> bool:
         """End the watcher's process group (the watcher and its caffeinate); False when it was

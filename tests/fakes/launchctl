@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Fake `launchctl` for tests: it never touches launchd. It appends its argv as one JSON line to
+$FAKE_LAUNCHCTL_LOG and keeps the loaded labels as files in $FAKE_LAUNCHCTL_STATE.
+
+- bootstrap gui/<uid> <plist>: loads the plist's Label; exit 5 "Bootstrap failed: 5:
+  Input/output error" when it is loaded already (as launchctl answers), or the file is no plist
+- bootout gui/<uid>/<label>: unloads it; exit 3 "No such process" when it was not loaded
+- print gui/<uid>/<label>: a few lines with "last exit code = 0" when loaded, else exit 113
+  "Could not find service"
+"""
+
+import json
+import os
+import plistlib
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+with open(os.environ["FAKE_LAUNCHCTL_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\n")
+state = Path(os.environ["FAKE_LAUNCHCTL_STATE"])
+state.mkdir(parents=True, exist_ok=True)
+
+
+def loaded(label: str) -> Path:
+    return state / f"loaded-{label}"
+
+
+if argv[:1] == ["bootstrap"] and len(argv) == 3:
+    try:
+        label = plistlib.loads(Path(argv[2]).read_bytes())["Label"]
+    except Exception:
+        sys.stderr.write("Bootstrap failed: 5: Input/output error\n")
+        sys.exit(5)
+    if loaded(label).exists():
+        sys.stderr.write("Bootstrap failed: 5: Input/output error\n")
+        sys.exit(5)
+    loaded(label).write_text(argv[2])
+elif argv[:1] == ["bootout"] and len(argv) == 2:
+    label = argv[1].rsplit("/", 1)[-1]
+    if not loaded(label).exists():
+        sys.stderr.write("Boot-out failed: 3: No such process\n")
+        sys.exit(3)
+    loaded(label).unlink()
+elif argv[:1] == ["print"] and len(argv) == 2:
+    label = argv[1].rsplit("/", 1)[-1]
+    if not loaded(label).exists():
+        sys.stderr.write(f'Bad request.\nCould not find service "{label}" in domain for user\n')
+        sys.exit(113)
+    print(f"{argv[1]} = {{\n\tactive count = 0\n\tstate = not running\n\tlast exit code = 0\n}}")
+else:
+    sys.stderr.write(f"fake launchctl: unexpected {argv}\n")
+    sys.exit(64)

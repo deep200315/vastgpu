@@ -85,12 +85,16 @@ class FakeWatcher:
     starts: list[tuple[str, int, datetime]] = field(default_factory=list)
     stops: list[int] = field(default_factory=list)
     on_stop: Callable[[InstanceState], None] | None = None
+    alive: bool = True  # what running() answers for a pid it started and did not stop
 
     def start(self, store: Store, state: InstanceState, deadline: datetime) -> int:
         if self.fail is not None:
             raise VastgpuError(self.fail)
         self.starts.append((state.label, state.instance_id, deadline))
         return self.pid + len(self.starts) - 1
+
+    def running(self, state: InstanceState) -> bool:
+        return self.alive and state.watchdog_pid not in (None, *self.stops)
 
     def stop(self, state: InstanceState) -> bool:
         assert state.watchdog_pid is not None
@@ -202,6 +206,12 @@ class Fake:
             return []
         return [json.loads(line) for line in self.ssh_log.read_text().splitlines()]
 
+    def launchctl_calls(self) -> list[list[str]]:
+        path = self.root / "launchctl-argv.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
     def kaggle_calls(self) -> list[list[str]]:
         if not self.kaggle_log.exists():
             return []
@@ -283,6 +293,8 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         "FAKE_KAGGLE_LOG": str(f.kaggle_log),
         "FAKE_KAGGLE_STATE": str(f.kaggle_state),
         "FAKE_KAGGLE_SCENARIO": str(f.kaggle_scenario_path),
+        "FAKE_LAUNCHCTL_LOG": str(f.root / "launchctl-argv.jsonl"),
+        "FAKE_LAUNCHCTL_STATE": str(f.root / "fake-launchd"),
         "VASTGPU_KAGGLE_POLL_SECONDS": "60",
         "VASTGPU_KAGGLE_DATASET_TIMEOUT_S": "600",
         "VASTGPU_KAGGLE_QUEUE_TIMEOUT_S": "600",

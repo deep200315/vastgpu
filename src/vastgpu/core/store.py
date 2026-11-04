@@ -69,6 +69,21 @@ class Store:
     def clear_state(self, label: str) -> None:
         self.state_path(label).unlink(missing_ok=True)
 
+    def states(self) -> tuple[list[InstanceState], list[str]]:
+        """Every state file, of any project: those that read, and why each other did not."""
+        found, problems = [], []
+        if not self.instances_dir.is_dir():
+            return [], []
+        for path in sorted(self.instances_dir.glob("*.json")):
+            try:
+                state = self.read_state(path.stem)
+            except VastgpuError as e:
+                problems.append(str(e))
+                continue
+            if state is not None:
+                found.append(state)
+        return found, problems
+
     # Kaggle run state ----------------------------------------------------------
 
     def kaggle_path(self, label: str) -> Path:
