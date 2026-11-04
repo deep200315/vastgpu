@@ -114,10 +114,16 @@ def _guard[T](fn: Callable[[], T]) -> T:
         fail(str(e))
 
 
-def _sweep(quiet: bool) -> sweeping.Report:
+def _sweep(quiet: bool, report_live: bool = True) -> sweeping.Report:
     settings = Settings()
     return sweeping.sweep(
-        Store(settings.home), settings, CLOCK, sweeping.VastaiClient(), WATCHER, quiet=quiet
+        Store(settings.home),
+        settings,
+        CLOCK,
+        sweeping.VastaiClient(),
+        WATCHER,
+        quiet=quiet,
+        report_live=report_live,
     )
 
 
@@ -125,7 +131,7 @@ def _sweep_first() -> None:
     """`up` and `run-all` first destroy every rental past its deadline: a Mac watchdog dies
     when the Mac restarts. Its problems are warnings; the new rental goes ahead."""
     try:
-        report = _sweep(quiet=True)
+        report = _sweep(quiet=True, report_live=False)
     except VastgpuError as e:
         typer.echo(f"warning: the sweep failed: {e}; run `vastgpu sweep`", err=True)
         return
@@ -347,9 +353,23 @@ def status(ctx: typer.Context, stage: StageOpt) -> None:
 
 @app.command()
 def run(ctx: typer.Context, stage: StageOpt) -> None:
-    """Run setup and run over ssh; exits with the remote exit code."""
+    """Run setup and run on the instance, detached (it goes on if this Mac stops), and wait
+    for it; exits with the remote exit code."""
     c = _ctx(ctx)
     raise typer.Exit(_guard(lambda: rental.run(c, stage)))
+
+
+@app.command()
+def resume(ctx: typer.Context, stage: StageOpt) -> None:
+    """Carry on a rental whose vastgpu stopped (a power cut, a closed terminal): finish
+    booting and arming, push, run or re-attach to its detached run, pull and down. Closes a
+    rental whose instance is gone. Sweeps first; run-all on a stage with a rental recorded
+    does the same."""
+    _sweep_first()
+    c = _ctx(ctx)
+    if _is_pair(c, stage):
+        raise typer.Exit(_guard(lambda: pair.resume(c, stage)))
+    raise typer.Exit(_guard(lambda: rental.resume(c, stage)))
 
 
 @app.command()

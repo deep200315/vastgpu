@@ -170,18 +170,16 @@ def test_signal_mid_run_destroys(fake: Fake, sig: signal.Signals) -> None:
 
 
 @pytest.mark.e2e
-def test_a_hung_run_is_killed_and_reaped_when_the_test_stops_early(fake: Fake) -> None:
-    """The cleanup itself: leave vastgpu and its ssh hanging, as a failing test would. Stopping
-    it the owner's way still destroys the instance and leaves nothing running."""
+def test_a_hung_run_is_stopped_and_reaped_when_the_test_stops_early(fake: Fake) -> None:
+    """The cleanup itself: leave vastgpu polling a run that hangs on the instance, as a failing
+    test would. Stopping it the owner's way still destroys the instance and leaves nothing
+    running here (the run was detached on the instance, which is destroyed)."""
     with _running(fake, *RUN_ALL, "--yes", FAKE_SSH_HANG="1") as proc:
         assert proc.stdout is not None
         for line in proc.stdout:
             if line.strip() == "remote: hanging":
                 break
-        ssh = int((fake.root / "fake-ssh.pid").read_text())
-        assert not _gone(ssh, group=False)
     assert _gone(proc.pid, group=True)
-    assert _gone(ssh, group=False)
     assert proc.returncode == 130
     assert fake.calls_named("destroy") == [DESTROY]
 
@@ -190,13 +188,15 @@ def test_a_hung_run_is_killed_and_reaped_when_the_test_stops_early(fake: Fake) -
 def test_run_all_on_an_image_without_rsync(
     fake: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The instance's shell sees only tar and mkdir (nvidia/cuda images have no rsync): push,
-    run and pull all still work, through tar over ssh."""
+    """The instance's shell sees tar, mkdir, bash and a few coreutils, and no rsync (nvidia/cuda
+    images have none): push, run and pull all still work, through tar over ssh."""
     import shutil
 
     tools = tmp_path / "remote-bin"
     tools.mkdir()
-    for tool in ("tar", "mkdir"):
+    # tar and mkdir for push and pull; bash and coreutils for the detached run (ps and sleep
+    # stand in here for Linux's /proc).
+    for tool in ("tar", "mkdir", "bash", "tail", "head", "tr", "ps", "sleep"):
         found = shutil.which(tool)
         assert found is not None
         (tools / tool).symlink_to(found)

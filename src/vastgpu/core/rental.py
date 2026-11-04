@@ -1,6 +1,8 @@
 """The rental lifecycle: up, push, run, pull, down, and run-all, which always ends in down."""
 
 import contextlib
+import fcntl
+import secrets
 import shlex
 import shutil
 import signal
@@ -13,7 +15,7 @@ from pathlib import Path
 from types import FrameType
 
 from vastgpu.config import Settings
-from vastgpu.core import billing, mac_watchdog, remote, vastai, watchdog
+from vastgpu.core import billing, mac_watchdog, remote, remote_run, vastai, watchdog
 from vastgpu.core.clock import Clock, SystemClock
 from vastgpu.core.mac_watchdog import ProcessWatcher, Watcher
 from vastgpu.core.project import (
@@ -81,6 +83,19 @@ class Ctx:
         if state is None:
             raise VastgpuError(f"no instance recorded for {label}; run `up` first")
         return state
+
+
+def timeouts(settings: Settings, vm: bool) -> tuple[float, float]:
+    """The boot and arm timeouts for a VM or a container."""
+    if vm:
+        return settings.vm_boot_timeout_s, settings.vm_arm_timeout_s
+    return settings.boot_timeout_s, settings.arm_timeout_s
+
+
+def _update(ctx: Ctx, state: InstanceState, **changes: object) -> InstanceState:
+    state = state.model_copy(update=changes)
+    ctx.store.write_state(state)
+    return state
 
 
 def ledger_line(rec: DownRecord) -> str:
@@ -314,6 +329,9 @@ def create(ctx: Ctx, plan: Plan, pair: str | None = None) -> tuple[InstanceState
         vm=bool(stage.vm),
         pair=pair,
         watchdog=stage.watchdog,
+        phase="created",
+        boot_timeout_s=timeouts(ctx.settings, bool(stage.vm))[0],
+        arm_timeout_s=timeouts(ctx.settings, bool(stage.vm))[1],
     )
     ctx.store.write_state(state)
     say(f"created instance {instance_id} ({label}); state: {ctx.store.state_path(label)}")
@@ -417,13 +435,16 @@ def _record_price(ctx: Ctx, state: InstanceState, dph: float) -> InstanceState:
 
 
 def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> InstanceState:
+    """Wait for running (the boot timeout counts from create, also when resume carries on
+    after the Mac died), then for the watchdog to arm (or, Mac-watched, for SSH)."""
     poll = ctx.settings.poll_seconds
-    boot_timeout, arm_timeout = (
-        (ctx.settings.vm_boot_timeout_s, ctx.settings.vm_arm_timeout_s)
-        if state.vm
-        else (ctx.settings.boot_timeout_s, ctx.settings.arm_timeout_s)
-    )
-    deadline = ctx.clock.monotonic() + boot_timeout
+    boot_timeout, arm_timeout = timeouts(ctx.settings, state.vm)
+    if state.boot_timeout_s is not None:
+        boot_timeout = state.boot_timeout_s
+    if state.arm_timeout_s is not None:
+        arm_timeout = state.arm_timeout_s
+    since_create = max(0.0, (ctx.clock.now() - state.started_at).total_seconds())
+    deadline = ctx.clock.monotonic() + boot_timeout - since_create
     while True:
         inst = vastai.show_instance(state.instance_id)
         if inst is None:
@@ -442,12 +463,13 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
         if inst.status in DEAD_STATUSES:
             raise VastgpuError(f"instance status is {inst.status!r}; it will never reach running")
         if ctx.clock.monotonic() > deadline:
-            raise VastgpuError(f"not running after {boot_timeout:.0f}s")
+            raise VastgpuError(f"not running {boot_timeout:.0f}s after create")
         say(f"waiting: status {inst.status}")
         ctx.clock.sleep(poll)
 
     if state.watchdog == "mac":
         _wait_ssh(ctx, state, arm_timeout)
+        state = _update(ctx, state, phase="up")
         say(
             f"SSH answers. The Mac watchdog (pid {state.watchdog_pid}) destroys instance "
             f"{state.instance_id} at {utc(state.deadline_utc)}. Next: push, run, pull, down."
@@ -486,7 +508,7 @@ def bring_up(ctx: Ctx, state: InstanceState, verify_gpu: bool = False) -> Instan
         if ctx.clock.monotonic() > deadline:
             raise ArmError(f"watchdog not armed after {arm_timeout:.0f}s ({last})")
         ctx.clock.sleep(poll)
-    state = _record_deadline(ctx, state)
+    state = _update(ctx, _record_deadline(ctx, state), phase="up")
     say(
         f"watchdog armed: instance {state.instance_id} destroys itself after "
         f"{state.max_hours:g} h. Next: push, run, pull, down."
@@ -620,6 +642,7 @@ def push(ctx: Ctx, stage_name: str) -> InstanceState:
             remote.ssh_push(ssh_base, local, remote_dir)
     state = state.model_copy(
         update={
+            "phase": "pushed",
             "git_commit": shas[0],
             "extra_commits": {
                 r.name: sha for r, sha in zip(ctx.config.extra_repos, shas[1:], strict=True)
@@ -670,10 +693,14 @@ def run(
     stage_name: str,
     extra_env: dict[str, str] | None = None,
     around: tuple[str, str] | None = None,
+    *,
+    attach: bool = False,
 ) -> int:
-    """setup then run over ssh; returns the remote exit code. extra_env is exported too, and
-    around is shell run before the stage's run (it must succeed) and after it, whatever the
-    run's exit code."""
+    """setup then run on the instance, detached (remote_run), so it keeps going if this Mac
+    stops; polls until it ends. Returns its exit code, or 1 if it died without one. extra_env
+    is exported too, and around is shell run before the stage's run (it must succeed) and
+    after it, whatever the run's exit code. attach: wait for the run the state file records
+    (starting it if the instance never got it) instead of starting another."""
     stage = ctx.stage(stage_name)
     state = ctx.require_state(ctx.label(stage_name))
     if state.dph is None:
@@ -693,14 +720,53 @@ def run(
         f"export {exports} && cd {shlex.quote(ctx.config.remote_dir)} "
         f"&& ( {stage.setup} ) && {body}"
     )
-    log = (
-        ctx.store.logs_dir
-        / f"{state.label}-{state.instance_id}-{ctx.clock.now():%Y%m%dT%H%M%SZ}.log"
+
+    def ssh(remote_command: str) -> list[str]:
+        return ctx.ssh(state, remote_command)
+
+    start: Callable[[], None] | None = None
+    if attach and state.phase == "running" and state.run_id is not None:
+        run_id = state.run_id
+        start = lambda: remote_run.launch(ssh, run_id, command)  # noqa: E731
+        say(f"re-attaching to run {run_id} of {stage.name} on instance {state.instance_id}")
+    else:
+        run_id = f"{ctx.clock.now():%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+        state = _update(ctx, state, phase="running", run_id=run_id, run_exit=None)
+        remote_run.launch(ssh, run_id, command)
+        say(
+            f"started {stage.name} on instance {state.instance_id} as run {run_id}, detached: "
+            f"it goes on if this Mac stops (`vastgpu resume` re-attaches)"
+        )
+    log = ctx.store.logs_dir / f"{state.label}-{state.instance_id}-{run_id}.log"
+    say(f"waiting for run {run_id}; log: {log}")
+    code = remote_run.wait(
+        ssh,
+        run_id,
+        log,
+        clock=ctx.clock,
+        poll_s=ctx.settings.run_poll_seconds,
+        box_gone=lambda: instance_gone(ctx, state),
+        warn=warn,
+        start=start,
     )
-    say(f"running {stage.name} on instance {state.instance_id}; log: {log}")
-    code = remote.ssh_stream(ctx.ssh(state, command), log)
+    _update(ctx, ctx.require_state(state.label), phase="ran", run_exit=code)
+    if code is None:
+        warn(
+            f"run {run_id} on instance {state.instance_id} died without an exit code (the "
+            f"instance restarted, or its process was killed); log: {log}"
+        )
+        return 1
     say(f"remote exit code {code}; log: {log}")
     return code
+
+
+def instance_gone(ctx: Ctx, state: InstanceState) -> bool:
+    """vast.ai says the instance no longer exists. An error asking counts as not gone."""
+    try:
+        inst = vastai.show_instance(state.instance_id)
+    except VastaiError:
+        return False
+    return inst is None or inst.cur_state == "unloaded"
 
 
 def pull(ctx: Ctx, stage_name: str) -> list[str]:
@@ -723,6 +789,7 @@ def pull(ctx: Ctx, stage_name: str) -> list[str]:
             missing.append(path)
         else:
             say(f"pulled {path} -> {local}")
+    _update(ctx, ctx.require_state(state.label), phase="pulled")
     return missing
 
 
@@ -767,6 +834,96 @@ def last_down(ctx: Ctx, label: str, since: datetime) -> DownRecord | None:
     return downs[-1] if downs else None
 
 
+@contextlib.contextmanager
+def driving(ctx: Ctx, labels: Sequence[str]) -> Iterator[None]:
+    """One vastgpu drives a rental at a time: a second run-all or resume of it refuses. The lock
+    (flock on instances/<label>.lock) ends with its process, so a power cut frees it."""
+    ctx.store.ensure()
+    held = []
+    try:
+        for label in labels:
+            f = ctx.store.lock_path(label).open("a")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                raise VastgpuError(
+                    f"another vastgpu is driving {label} right now (its run-all or resume); "
+                    f"let it finish, or stop it first"
+                ) from None
+            held.append(f)
+        yield
+    finally:
+        for f in held:
+            f.close()  # closing releases the lock
+
+
+def run_code(state: InstanceState | None) -> int:
+    """The run's exit code once known; 1 when it never ran, or died without one."""
+    if state is None or state.phase not in ("ran", "pulled") or state.run_exit is None:
+        return 1
+    return state.run_exit
+
+
+def drive(ctx: Ctx, stage_name: str) -> int:
+    """Carry a rental on from its recorded phase: bring it up (created), push (up), run or
+    re-attach to its run (pushed, running). Returns the run's exit code; pulling and down are
+    the caller's, as they run on every exit path."""
+    label = ctx.label(stage_name)
+    state = ctx.require_state(label)
+    if state.phase == "created":
+        state = bring_up_or_diagnose(ctx, state)
+    if state.phase == "up":
+        state = push(ctx, stage_name)
+    if state.phase in ("pushed", "running"):
+        run(ctx, stage_name, attach=True)
+    return run_code(ctx.store.read_state(label))
+
+
+def bring_up_or_diagnose(ctx: Ctx, state: InstanceState) -> InstanceState:
+    """bring_up, keeping the watchdog's diagnostics when it did not arm."""
+    try:
+        return bring_up(ctx, state, verify_gpu=state.gpu_name is None)
+    except ArmError as e:
+        save_diagnostics(ctx, ctx.store.read_state(state.label) or state, str(e))
+        raise
+
+
+def pull_rest(ctx: Ctx, stage_names: Sequence[str], code: int) -> int:
+    """Pull every side that was pushed and not pulled yet: after its run, also a failed one."""
+    for name in stage_names:
+        state = ctx.store.read_state(ctx.label(name))
+        if state is not None and state.phase in ("pushed", "running", "ran"):
+            code = pull_after_run(ctx, name, code)
+    return code
+
+
+def rewatch(ctx: Ctx, state: InstanceState) -> InstanceState:
+    """A Mac watchdog dies with the Mac: start it again, for the same deadline."""
+    deadline = state.deadline_utc
+    if state.watchdog != "mac" or deadline is None or ctx.watcher.running(state):
+        return state
+    if ctx.clock.now() >= deadline:
+        return state  # past its deadline: the sweep destroys it
+    pid = ctx.watcher.start(ctx.store, state, deadline)
+    state = _update(ctx, state, watchdog_pid=pid)
+    say(
+        f"restarted the Mac watchdog (pid {pid}): it destroys instance {state.instance_id} at "
+        f"{utc(deadline)}"
+    )
+    return state
+
+
+def resumable(ctx: Ctx, state: InstanceState) -> InstanceState:
+    if state.phase is None:
+        raise VastgpuError(
+            f"{state.label}'s state file was written by a vastgpu before 0.12.0, which did not "
+            f"record how far a rental got; end it with `vastgpu --project {ctx.project_dir} "
+            f"down --stage {state.stage}`"
+        )
+    return state
+
+
 def run_all(
     ctx: Ctx,
     stage_name: str,
@@ -776,32 +933,87 @@ def run_all(
     yes: bool,
     cheapest: bool = False,
 ) -> int:
-    """up -> push -> run -> pull -> down. down runs on every exit path.
+    """up -> push -> run -> pull -> down. down runs on every exit path. When the stage already
+    has a rental recorded (its vastgpu stopped: a power cut, a closed terminal), it resumes
+    that one instead of renting another.
 
     The exit code is run's, 130 on SIGINT/SIGTERM, or 1 if another step failed.
     """
     label = ctx.label(stage_name)
+    with driving(ctx, [label]):
+        if ctx.store.read_state(label) is not None:
+            say(f"{label} has a rental recorded already: resuming it, not renting another")
+            return _resume(ctx, stage_name)
+        began = ctx.clock.now()
+        code = 1
+        with guarded_signals() as hold:
+            try:
+                interrupted = False
+                try:
+                    plan = plan_up(ctx, stage_name, offer_id, max_dph, max_hours, cheapest)
+                    if not yes:
+                        raise VastgpuError(
+                            "refusing to rent without --yes: creating an instance is a purchase"
+                        )
+                    create(ctx, plan)
+                    code = drive(ctx, stage_name)
+                except Interrupted as e:
+                    warn(f"{e} received: cleaning up")
+                    code, interrupted = 130, True
+                except VastgpuError as e:
+                    warn(f"error: {e}")
+                    code = 1
+                if not interrupted:  # pull even if run failed
+                    code = pull_rest(ctx, [stage_name], code)
+            finally:
+                hold()
+                code = final_down(ctx, stage_name, label, code)
+        report_costs(ctx, [label], began, wait=code != 130)
+        return code
+
+
+def resume(ctx: Ctx, stage_name: str) -> int:
+    """Carry on a rental whose vastgpu stopped (a power cut, a closed terminal): finish booting
+    and arming, push, run or re-attach to its detached run, pull and down, on every exit path
+    as run-all. A rental whose instance is gone is closed in the ledger."""
+    with driving(ctx, [ctx.label(stage_name)]):
+        return _resume(ctx, stage_name)
+
+
+def _resume(ctx: Ctx, stage_name: str) -> int:
+    label = ctx.label(stage_name)
+    state = resumable(ctx, ctx.require_state(label))
+    say(
+        f"resuming {label}: instance {state.instance_id}, phase {state.phase}"
+        + (f", deadline {utc(state.deadline_utc)}" if state.deadline_utc else "")
+    )
     began = ctx.clock.now()
-    code = 1
+    code, reason = 1, None
     with guarded_signals() as hold:
         try:
-            ran = interrupted = False
+            interrupted = gone = False
             try:
-                up(ctx, stage_name, offer_id, max_dph, max_hours, yes, cheapest)
-                push(ctx, stage_name)
-                ran = True
-                code = run(ctx, stage_name)
+                if instance_gone(ctx, state):
+                    gone = True
+                    warn(
+                        f"instance {state.instance_id} is gone (its watchdog or vast.ai "
+                        f"destroyed it): closing its record"
+                    )
+                    code, reason = run_code(state), "resume: the instance was already gone"
+                else:
+                    rewatch(ctx, state)
+                    code = drive(ctx, stage_name)
             except Interrupted as e:
                 warn(f"{e} received: cleaning up")
                 code, interrupted = 130, True
             except VastgpuError as e:
                 warn(f"error: {e}")
                 code = 1
-            if ran and not interrupted:  # pull even if run failed
-                code = pull_after_run(ctx, stage_name, code)
+            if not interrupted and not gone:
+                code = pull_rest(ctx, [stage_name], code)
         finally:
             hold()
-            code = final_down(ctx, stage_name, label, code)
+            code = final_down(ctx, stage_name, label, code, reason=reason or "resume")
     report_costs(ctx, [label], began, wait=code != 130)
     return code
 
@@ -853,12 +1065,12 @@ def pull_after_run(ctx: Ctx, stage_name: str, code: int) -> int:
     return code
 
 
-def final_down(ctx: Ctx, stage_name: str, label: str, code: int) -> int:
+def final_down(ctx: Ctx, stage_name: str, label: str, code: int, reason: str = "run-all") -> int:
     for attempt in range(1, 4):
         if ctx.store.read_state(label) is None:
             return code
         try:
-            down(ctx, stage_name, reason=f"run-all (exit {code})")
+            down(ctx, stage_name, reason=f"{reason} (exit {code})")
             return code
         except VastgpuError as e:
             warn(f"error: down attempt {attempt} failed: {e}")

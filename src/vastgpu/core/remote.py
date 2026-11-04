@@ -2,7 +2,6 @@
 
 import shlex
 import subprocess
-import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -112,44 +111,21 @@ def ssh_write(argv: list[str], data: bytes, remote_path: str, timeout: float = 1
 
 def ssh_capture(argv: list[str], timeout: float = 120) -> tuple[int, str, str]:
     """Run ssh; return its exit code, stdout and stderr (255 and a note on a timeout)."""
+    code, out, err = ssh_capture_bytes(argv, timeout)
+    return code, out.decode(errors="replace"), err
+
+
+def ssh_capture_bytes(argv: list[str], timeout: float = 120) -> tuple[int, bytes, str]:
+    """ssh_capture with stdout as bytes, for log bytes counted exactly."""
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-            check=False, start_new_session=True,
-        )  # fmt: skip
-    except subprocess.TimeoutExpired:
-        return 255, "", f"ssh timed out after {timeout:.0f}s"
-    except FileNotFoundError:
-        raise VastgpuError("ssh is not on PATH") from None
-    return proc.returncode, proc.stdout, proc.stderr
-
-
-def ssh_stream(argv: list[str], log_path: Path) -> int:
-    """Run ssh, print its output live and tee it to log_path. Returns the remote exit code."""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            start_new_session=True,
+            argv, capture_output=True, timeout=timeout, check=False, start_new_session=True
         )
+    except subprocess.TimeoutExpired:
+        return 255, b"", f"ssh timed out after {timeout:.0f}s"
     except FileNotFoundError:
         raise VastgpuError("ssh is not on PATH") from None
-    with proc, log_path.open("w") as log:
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                log.write(line)
-                log.flush()
-            return proc.wait()
-        except BaseException:
-            proc.kill()
-            raise
+    return proc.returncode, proc.stdout, proc.stderr.decode(errors="replace")
 
 
 def git(repo: Path, *args: str) -> str:

@@ -55,6 +55,19 @@ class InstanceState(Tolerant):
     deadline_utc: AwareDatetime | None = None
     git_commit: str | None = None  # set by push
     extra_commits: dict[str, str] = Field(default_factory=dict)  # repo dir name -> sha
+    # How far the rental got, so `resume` carries on after the Mac died (0.12.0): created, up
+    # (running and armed), pushed, running (run_id started on the instance, detached), ran
+    # (run_exit: its exit code, None if it died without one) and pulled. None: written before
+    # 0.12.0, so resume cannot tell.
+    phase: str | None = None
+    run_id: str | None = None
+    run_exit: int | None = None
+    pair_connected: bool = False  # a pair's runner holds the throwaway key to the model box
+    # The boot and arm timeouts this rental waits with (VASTGPU_*_TIMEOUT_S when it was
+    # created): the boot one counts from create, also on resume, and the sweep adds both to an
+    # inside watchdog's deadline it never read.
+    boot_timeout_s: float | None = None
+    arm_timeout_s: float | None = None
 
 
 class UpRecord(Versioned):

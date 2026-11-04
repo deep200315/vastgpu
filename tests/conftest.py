@@ -282,6 +282,7 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> I
         "VASTGPU_BOOT_TIMEOUT_S": "60",
         "VASTGPU_ARM_TIMEOUT_S": "30",
         "VASTGPU_DESTROY_TIMEOUT_S": "60",
+        "VASTGPU_RUN_POLL_SECONDS": "30",
         "VASTGPU_VM_BOOT_TIMEOUT_S": "120",
         "VASTGPU_VM_ARM_TIMEOUT_S": "90",
         "VASTGPU_INVOICE_WAIT_S": "30",

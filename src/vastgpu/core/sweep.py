@@ -24,15 +24,24 @@ the sweep never cuts a rental shorter than its own watchdog would.
 An error (no network, vast.ai down) is retried twice, 10 s and then 20 s later. An instance
 still not confirmed gone stays recorded for the next sweep, and the sweep exits 1. Running it
 again is safe: a closed rental has no state file. A lock in $VASTGPU_HOME keeps two sweeps
-from closing one rental twice. `up` and `run-all` sweep first; the opt-in sweep agent
+from closing one rental twice. `up`, `run-all` and `resume` sweep first; the opt-in sweep agent
 (sweep_agent.py) sweeps at login and every 5 minutes.
+
+It never resumes a rental. It names each one still within its deadline that no vastgpu drives
+(its run-all or resume died with the Mac), with the `resume` and `down` commands for it; the
+agent does so once per boot of this Mac.
 """
 
 import contextlib
 import fcntl
+import json
+import re
+import shlex
+import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Literal, Protocol
 
 from vastgpu.config import Settings
@@ -88,6 +97,9 @@ class Report:
 
 
 def deadline_of(state: InstanceState, settings: Settings) -> datetime:
+    """The recorded deadline, or for an inside watchdog that never reported one, create +
+    max_hours + the boot and arm timeouts the rental used (recorded since 0.12.0; this
+    vastgpu's settings for an older state file)."""
     if state.deadline_utc is not None:
         return state.deadline_utc
     end = state.started_at + timedelta(hours=state.max_hours)
@@ -98,6 +110,8 @@ def deadline_of(state: InstanceState, settings: Settings) -> datetime:
         if state.vm
         else (settings.boot_timeout_s, settings.arm_timeout_s)
     )
+    boot = state.boot_timeout_s if state.boot_timeout_s is not None else boot
+    arm = state.arm_timeout_s if state.arm_timeout_s is not None else arm
     return end + timedelta(seconds=boot + arm)
 
 
@@ -213,9 +227,13 @@ def sweep(
     out: Callable[[str], None] = print,
     *,
     quiet: bool = False,
+    report_live: bool = True,
+    boot: Callable[[], str | None] = lambda: boot_id(),
 ) -> Report:
-    """Destroy and close every recorded rental past its deadline. quiet: say nothing when
-    nothing was due (the agent's 5-minute runs, and `up`)."""
+    """Destroy and close every recorded rental past its deadline, then name each rental still
+    within it that no vastgpu drives (report_live), one line each: a run-all or resume died
+    with the Mac. It never resumes them. quiet (the agent): say nothing when nothing was due,
+    and name a live rental once per boot of this Mac."""
     report = Report()
     with _locked(store):
         log = _logger(store, clock, out)
@@ -232,13 +250,8 @@ def sweep(
                 _sweep_one(store, state, deadline, settings, clock, client, watcher, log)
             )
         _record_costs(store, clock, client, report, log)
-    for state, deadline in report.pending:
-        if state.watchdog == "mac" and not watcher.running(state) and not quiet:
-            out(
-                f"sweep: warning: {state.label} instance {state.instance_id} has no running "
-                f"Mac watchdog (pid {state.watchdog_pid}; did this Mac restart?). The first "
-                f"sweep after {utc(deadline)} destroys it; `vastgpu down` ends it now."
-            )
+        if report_live:
+            _report_live(store, report, watcher, log, boot() if quiet else None, quiet)
     if not report.swept and not report.unreadable and not quiet:
         upcoming = min((d for _, d in report.pending), default=None)
         out(
@@ -246,6 +259,61 @@ def sweep(
             + (f", the next deadline {utc(upcoming)})" if upcoming else ")")
         )
     return report
+
+
+def boot_id() -> str | None:
+    """When this machine last booted (macOS `sysctl kern.boottime`, Linux /proc/stat), so the
+    agent names a live rental once per boot; None when neither answers."""
+    try:
+        out = subprocess.run(
+            ["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=10
+        ).stdout
+        if match := re.search(r"sec = (\d+)", out):
+            return match.group(1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return line.split()[1]
+    return None
+
+
+REPORTED = "sweep-reported.json"
+
+
+def _report_live(
+    store: Store,
+    report: Report,
+    watcher: Watcher,
+    log: Callable[[str], None],
+    boot: str | None,
+    once_per_boot: bool,
+) -> None:
+    path = store.home / REPORTED
+    seen: list[str] = []
+    if once_per_boot and boot is not None:
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(path.read_text())
+            if data.get("boot") == boot:
+                seen = list(data.get("seen", []))
+    for state, deadline in report.pending:
+        key = f"{state.label}:{state.instance_id}"
+        if store.driven(state.label) or key in seen:
+            continue
+        seen.append(key)
+        stage = state.pair.removeprefix(f"{state.project}-") if state.pair else state.stage
+        project = shlex.quote(state.project_dir)
+        unwatched = state.watchdog == "mac" and not watcher.running(state)
+        log(
+            f"{state.label} instance {state.instance_id}: within its deadline {utc(deadline)}"
+            f" (phase {state.phase or 'unknown'}), and no vastgpu is driving it"
+            + ("; its Mac watchdog is not running" if unwatched else "")
+            + f". `vastgpu --project {project} resume --stage {stage}` carries it on; "
+            f"`vastgpu --project {project} down --stage {stage}` ends it."
+        )
+    if once_per_boot and boot is not None:
+        path.write_text(json.dumps({"boot": boot, "seen": seen}) + "\n")
 
 
 def _record_costs(

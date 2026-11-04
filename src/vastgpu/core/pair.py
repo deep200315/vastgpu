@@ -10,14 +10,17 @@ run-all on a paired stage:
 2. Creates both before waiting for either, so they boot together, then waits for each to run
    and arm its own watchdog (a side with `watchdog = "mac"` starts its Mac watchdog at create
    and waits only for SSH). If either fails, both are destroyed.
-3. Makes a throwaway ed25519 keypair for this run (never the owner's key), authorises its
-   public key on the model box, and gives the private key, with the model box's host key as
-   this Mac recorded it, to the runner only.
-4. Pushes the code to both and runs the model's setup and run, which start its server and
-   exit 0. Then the runner's setup, a tunnel from the runner's 127.0.0.1:<port> to the model
-   box's 127.0.0.1:<port> (`ssh -N -L`, so the port is never public), the runner's run, and
-   the tunnel closed.
+3. Pushes the code to both, then makes a throwaway ed25519 keypair for this run (never the
+   owner's key), authorises its public key on the model box, and gives the private key, with
+   the model box's host key as this Mac recorded it, to the runner only.
+4. Runs the model's setup and run, which start its server and exit 0. Then the runner's
+   setup, a tunnel from the runner's 127.0.0.1:<port> to the model box's 127.0.0.1:<port>
+   (`ssh -N -L`, so the port is never public), the runner's run, and the tunnel closed. Both
+   runs are detached on their boxes (remote_run), so they go on if this Mac stops.
 5. Pulls both sides' results, destroys both on every exit path, and deletes the local key.
+
+Each side's state file records how far it got, so `resume` (or run-all again) carries a pair
+on after this Mac died: from booting, pushing, the key, either run, to pulling and down.
 
 Both sides see VASTGPU_PAIR_* and VASTGPU_PEER_* variables: the partner's instance id, label,
 GPU and real $/h, the pair's total $/h, and the earlier of the two watchdog deadlines.
@@ -28,25 +31,29 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from vastgpu.core import remote, rental, vastai
 from vastgpu.core.project import bandwidth_usd, get_pair
 from vastgpu.core.rental import (
-    ArmError,
     Ctx,
     Interrupted,
     Plan,
-    bring_up,
+    bring_up_or_diagnose,
     create,
+    driving,
     final_down,
     guarded_signals,
+    instance_gone,
     plan_up,
-    pull_after_run,
+    pull_rest,
     push,
     report_costs,
+    resumable,
+    rewatch,
     run,
-    save_diagnostics,
+    run_code,
     say,
     utc,
     warn,
@@ -215,47 +222,56 @@ def _states(ctx: Ctx, s: Sides) -> tuple[InstanceState, InstanceState]:
     )
 
 
-def _rent_both(
-    ctx: Ctx, label: str, model_plan: Plan, runner_plan: Plan
-) -> tuple[InstanceState, InstanceState]:
-    """Create both, then bring each up. Anything raised leaves the states for the caller's
-    finally to destroy both."""
-    created = [create(ctx, model_plan, pair=label)]
-    created.append(create(ctx, runner_plan, pair=label))
-    ready = []
-    for state, verify_gpu in created:
-        try:
-            ready.append(bring_up(ctx, state, verify_gpu=verify_gpu))
-        except ArmError as e:
-            save_diagnostics(ctx, ctx.store.read_state(state.label) or state, str(e))
-            raise
-    return ready[0], ready[1]
+def _create_both(ctx: Ctx, label: str, model_plan: Plan, runner_plan: Plan) -> None:
+    """Create both before waiting for either, so they boot together. Anything raised leaves
+    the states for the caller's finally to destroy both."""
+    create(ctx, model_plan, pair=label)
+    create(ctx, runner_plan, pair=label)
 
 
-def _run_both(ctx: Ctx, s: Sides, label: str) -> int:
-    """Push, connect, run the model then the runner; the runner's exit code."""
-    push(ctx, s.model.name)
-    push(ctx, s.runner.name)
+def drive(ctx: Ctx, s: Sides, label: str) -> int:
+    """Carry both sides on from their recorded phases: bring each up, push both, give the
+    runner the throwaway key, run (or re-attach to) the model side, then the runner inside its
+    tunnel. The runner's exit code, or the model's when it failed."""
+    for side in (s.model, s.runner):
+        state = ctx.require_state(ctx.label(side.name))
+        if state.phase == "created":
+            bring_up_or_diagnose(ctx, state)
+    for side in (s.model, s.runner):
+        if ctx.require_state(ctx.label(side.name)).phase == "up":
+            push(ctx, side.name)
     model, runner = _states(ctx, s)
-    ctx.store.ensure()
-    folder = Path(tempfile.mkdtemp(prefix=f"pair-{label}-", dir=ctx.store.tmp_dir))
-    try:  # the key leaves this Mac as soon as both boxes have their half
-        _connect(ctx, model, runner, _keypair(ctx, folder, label))
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-    say(f"model side: setup and run on instance {model.instance_id}")
-    code = run(ctx, s.model.name, extra_env=pair_env(s.stage, label, model, runner))
-    if code != 0:
-        warn(f"the model side exited {code}, so the runner did not run")
-        return code
-    host, ssh_port = vastai.ssh_url(model.instance_id)
-    say(f"runner side: setup, tunnel and run on instance {runner.instance_id}")
-    return run(
-        ctx,
-        s.runner.name,
-        extra_env=pair_env(s.stage, label, runner, model),
-        around=tunnel_commands(host, ssh_port, s.stage.pair.port),
-    )
+    if runner.phase == "pushed" and not runner.pair_connected:
+        ctx.store.ensure()
+        folder = Path(tempfile.mkdtemp(prefix=f"pair-{label}-", dir=ctx.store.tmp_dir))
+        try:  # the key leaves this Mac as soon as both boxes have their half
+            _connect(ctx, model, runner, _keypair(ctx, folder, label))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        ctx.store.write_state(runner.model_copy(update={"pair_connected": True}))
+    model, runner = _states(ctx, s)
+    if model.phase in ("pushed", "running"):
+        say(f"model side: setup and run on instance {model.instance_id}")
+        run(ctx, s.model.name, extra_env=pair_env(s.stage, label, model, runner), attach=True)
+    model, runner = _states(ctx, s)
+    if run_code(model) != 0:
+        warn(f"the model side exited {run_code(model)}, so the runner did not run")
+        return run_code(model)
+    if runner.phase in ("pushed", "running"):
+        host, ssh_port = vastai.ssh_url(model.instance_id)
+        say(f"runner side: setup, tunnel and run on instance {runner.instance_id}")
+        run(
+            ctx,
+            s.runner.name,
+            extra_env=pair_env(s.stage, label, runner, model),
+            around=tunnel_commands(host, ssh_port, s.stage.pair.port),
+            attach=True,
+        )
+    return run_code(ctx.store.read_state(runner.label))
+
+
+def _labels(ctx: Ctx, s: Sides) -> list[str]:
+    return [ctx.label(side.name) for side in (s.model, s.runner)]
 
 
 def run_all(
@@ -268,39 +284,110 @@ def run_all(
     yes: bool,
 ) -> int:
     """Rent both sides, run model then runner, pull both, and destroy both on every exit path.
+    When either side has a rental recorded already, it resumes the pair instead.
 
     The exit code is the runner's (or the model's when it failed), 130 on SIGINT/SIGTERM, or 1
     if another step failed.
     """
     s = sides(ctx, stage_name)
     label = ctx.label(stage_name)
-    model_plan, runner_plan = plan_pair(ctx, s, model_max_dph, runner_max_dph, max_hours, max_cost)
-    if not yes:
-        raise VastgpuError("refusing to rent without --yes: creating instances is a purchase")
+    with driving(ctx, _labels(ctx, s)):
+        if any(ctx.store.read_state(x) for x in _labels(ctx, s)):
+            say(f"{label} has a rental recorded already: resuming it, not renting another")
+            return _resume(ctx, s, label)
+        model_plan, runner_plan = plan_pair(
+            ctx, s, model_max_dph, runner_max_dph, max_hours, max_cost
+        )
+        if not yes:
+            raise VastgpuError("refusing to rent without --yes: creating instances is a purchase")
+        began = ctx.clock.now()
+        code = 1
+        with guarded_signals() as hold:
+            try:
+                interrupted = False
+                try:
+                    _create_both(ctx, label, model_plan, runner_plan)
+                    code = drive(ctx, s, label)
+                except Interrupted as e:
+                    warn(f"{e} received: cleaning up")
+                    code, interrupted = 130, True
+                except VastgpuError as e:
+                    warn(f"error: {e}")
+                    code = 1
+                if not interrupted:  # pull both, even after a failed run
+                    code = pull_rest(ctx, [s.runner.name, s.model.name], code)
+            finally:
+                hold()
+                for side in (s.runner, s.model):
+                    code = final_down(ctx, side.name, ctx.label(side.name), code)
+        return _report(ctx, s, label, began, code)
+
+
+def resume(ctx: Ctx, stage_name: str) -> int:
+    """Carry on a pair whose vastgpu stopped, as run-all would have. If either box is gone, no
+    new run starts: a run still going on the other is waited for and pulled, then both are
+    closed."""
+    s = sides(ctx, stage_name)
+    with driving(ctx, _labels(ctx, s)):
+        return _resume(ctx, s, ctx.label(stage_name))
+
+
+def _resume(ctx: Ctx, s: Sides, label: str) -> int:
+    recorded = {
+        side.name: st
+        for side in (s.model, s.runner)
+        if (st := ctx.store.read_state(ctx.label(side.name)))
+    }
+    if not recorded:
+        raise VastgpuError(f"no instance recorded for either side of {label}")
+    for state in recorded.values():
+        resumable(ctx, state)
+        say(f"resuming {state.label}: instance {state.instance_id}, phase {state.phase}")
     began = ctx.clock.now()
     code = 1
     with guarded_signals() as hold:
         try:
-            rented = interrupted = False
+            interrupted = False
+            alive: list[str] = []
             try:
-                _rent_both(ctx, label, model_plan, runner_plan)
-                rented = True
-                code = _run_both(ctx, s, label)
+                alive = [name for name, st in recorded.items() if not instance_gone(ctx, st)]
+                if len(alive) == 2:
+                    for name in alive:
+                        rewatch(ctx, recorded[name])
+                    code = drive(ctx, s, label)
+                else:
+                    warn(
+                        f"{label}: "
+                        + ", ".join(
+                            f"{recorded[n].label} (instance {recorded[n].instance_id}) is gone"
+                            for n in recorded
+                            if n not in alive
+                        )
+                        + "; no new run starts"
+                    )
+                    for name in alive:  # a run still going on the other box is waited for
+                        if ctx.require_state(ctx.label(name)).phase == "running":
+                            run(ctx, name, attach=True)
+                    code = run_code(ctx.store.read_state(ctx.label(s.runner.name)))
             except Interrupted as e:
                 warn(f"{e} received: cleaning up")
                 code, interrupted = 130, True
             except VastgpuError as e:
                 warn(f"error: {e}")
                 code = 1
-            if rented and not interrupted:  # pull both, even after a failed run
-                code = pull_after_run(ctx, s.runner.name, code)
-                code = pull_after_run(ctx, s.model.name, code)
+            if not interrupted:
+                code = pull_rest(
+                    ctx, [n for n in (s.runner.name, s.model.name) if n in alive], code
+                )
         finally:
             hold()
             for side in (s.runner, s.model):
-                code = final_down(ctx, side.name, ctx.label(side.name), code)
-    labels = [ctx.label(side.name) for side in (s.model, s.runner)]
-    downs = report_costs(ctx, labels, began, wait=code != 130)
+                code = final_down(ctx, side.name, ctx.label(side.name), code, reason="resume")
+    return _report(ctx, s, label, began, code)
+
+
+def _report(ctx: Ctx, s: Sides, label: str, began: datetime, code: int) -> int:
+    downs = report_costs(ctx, _labels(ctx, s), began, wait=code != 130)
     at_dph = sum(d.cost for d in downs)
     say(f"pair {label}: ${at_dph:.2f} at dph; billed: {_billed_total(ctx, downs)}")
     return code

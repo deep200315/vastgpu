@@ -22,12 +22,19 @@ flags.
 - pull (`cd <dir> && tar -cf - -- <path>`): writes a tar holding <path>/pulled.txt if <path>
   is one of the scenario's remote_files (or that instance's remote_files_by_id), else tar's
   error and exit 2
-- anything else is the stage run:
-  FAKE_SSH_HANG=1       write its pid to $FAKE_SSH_PIDFILE, print "remote: hanging", then wait
-                        to be killed (for signal tests), 120 s at most so it can never linger
-  otherwise             print two lines and exit exit_by_id, else $FAKE_SSH_EXIT (default 0)
+- the detached run (vastgpu.core.remote_run): a launch records the run under
+  $FAKE_VASTAI_STATE/runs/<instance>/<run id>.json; each status poll answers from the mode
+  run_by_id gives the instance, else $FAKE_SSH_RUN, read at every poll:
+  done (default)  `exit <exit_by_id, else $FAKE_SSH_EXIT, else 0>`, log "remote: setup done",
+                  "remote: run done"
+  hang            running for ever, log "remote: hanging" ($FAKE_SSH_HANG=1 too)
+  crash           crashed: its process gone without an exit code
+  polls:N         running for N polls, a log line each, then done
+  A run never launched is absent.
+- anything else prints two lines and exits exit_by_id, else $FAKE_SSH_EXIT (default 0)
 FAKE_SSH_EXEC=1 runs every command except the probes locally with bash instead, stdin and all,
-with PATH=$FAKE_SSH_REMOTE_PATH when set (an image without rsync, say).
+with PATH=$FAKE_SSH_REMOTE_PATH when set (an image without rsync, say): a launch then starts
+a real detached run on this machine, under $HOME/.vastgpu-run.
 """
 
 import io
@@ -144,12 +151,42 @@ if "tar -cf - --" in command:
         tar.addfile(info, io.BytesIO(body))
     sys.stdout.buffer.write(out.getvalue())
     sys.exit(0)
-if os.environ.get("FAKE_SSH_HANG"):
-    if os.environ.get("FAKE_SSH_PIDFILE"):
-        Path(os.environ["FAKE_SSH_PIDFILE"]).write_text(str(os.getpid()))
-    print("remote: hanging", flush=True)
-    signal.alarm(120)  # SIGALRM ends it if nothing else does
-    signal.pause()  # the test signals vastgpu, which kills this process
+try:
+    words = shlex.split(command)
+except ValueError:
+    words = []
+if len(words) >= 5 and words[:2] == ["bash", "-c"] and words[3] in ("vastgpu-launch", "vastgpu-status"):
+    runs = Path(os.environ["FAKE_VASTAI_STATE"]) / "runs" / instance
+    record = runs / f"{words[4]}.json"
+    if words[3] == "vastgpu-launch":
+        runs.mkdir(parents=True, exist_ok=True)
+        if not record.exists():
+            record.write_text(json.dumps({"command": words[5], "polls": 0}))
+        print(f"vastgpu: run {words[4]} launched")
+        sys.exit(0)
+    offset, limit = int(words[5]), int(words[6])
+    if not record.exists():
+        sys.stdout.buffer.write(b"absent\n--- vastgpu log\n")
+        sys.exit(0)
+    data = json.loads(record.read_text())
+    data["polls"] += 1
+    record.write_text(json.dumps(data))
+    mode = "hang" if os.environ.get("FAKE_SSH_HANG") else str(
+        by_id("run_by_id", os.environ.get("FAKE_SSH_RUN", "done"))
+    )
+    code = int(by_id("exit_by_id", os.environ.get("FAKE_SSH_EXIT", "0")))
+    done = "remote: setup done\nremote: run done\n"
+    if mode == "hang":
+        status, log = "running", "remote: hanging\n"
+    elif mode == "crash":
+        status, log = "crashed", "remote: setup done\n"
+    elif mode.startswith("polls:"):
+        n = int(mode.split(":")[1])
+        working = "".join(f"remote: working {k}\n" for k in range(1, min(data["polls"], n) + 1))
+        status, log = ("running", working) if data["polls"] <= n else (f"exit {code}", working + done)
+    else:
+        status, log = f"exit {code}", done
+    sys.stdout.buffer.write(f"{status}\n--- vastgpu log\n".encode() + log.encode()[offset : offset + limit])
     sys.exit(0)
 print("remote: setup done")
 print("remote: run done")

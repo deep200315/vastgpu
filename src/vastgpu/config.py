@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     boot_timeout_s: float = Field(default=1200.0, gt=0)
     arm_timeout_s: float = Field(default=900.0, gt=0)
     destroy_timeout_s: float = Field(default=180.0, gt=0)
+    # How often the Mac asks a detached run (remote_run) whether it has finished.
+    run_poll_seconds: float = Field(default=30.0, ge=0)
     # VMs boot more slowly than containers ("Slower creation and boot times", docs.vast.ai
     # virtual-machines page, which gives no figures), so vm stages wait twice as long.
     vm_boot_timeout_s: float = Field(default=2400.0, gt=0)

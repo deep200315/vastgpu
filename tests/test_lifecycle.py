@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import INSTANCE_ID, PROJECT_TOML, Fake, git, make_repo
+from tests.test_pair import runs
 
 pytestmark = pytest.mark.integration
 
@@ -176,16 +177,19 @@ def test_run_exports_env_and_returns_remote_exit_code(
     assert "StrictHostKeyChecking=accept-new" in ssh
 
 
-def test_run_streams_and_tees_output(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_is_detached_and_its_output_echoed_and_kept(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
     up(fake)
     assert fake.invoke("push", *STAGE).exit_code == 0
     monkeypatch.setenv("FAKE_SSH_EXIT", "0")
     result = fake.invoke("run", *STAGE)
     assert result.exit_code == 0
+    assert "detached: it goes on if this Mac stops" in result.output
     assert "remote: run done" in result.output
     (log,) = (fake.home / "logs").glob("p2-kernels-*.log")
     assert "remote: run done" in log.read_text()
-    command = fake.ssh_calls()[-1][-1]
+    ((_, command),) = runs(fake)
     assert command.startswith("export VASTGPU_PROVIDER=vast.ai VASTGPU_INSTANCE_ID=7835610 ")
     assert command.endswith(
         "&& cd /workspace/p2 && ( bash gpu/setup.sh ) && ( bash gpu/run_all.sh )"

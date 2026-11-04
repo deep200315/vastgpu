@@ -1,5 +1,6 @@
 """vastgpu's home: the append-only ledger, per-label state files, logs."""
 
+import fcntl
 import json
 import os
 from collections.abc import Sequence
@@ -65,6 +66,22 @@ class Store:
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(state.model_dump_json(indent=2) + "\n")
         os.replace(tmp, path)
+
+    def lock_path(self, label: str) -> Path:
+        """Held (flock) by the vastgpu driving the label's rental: run-all or resume."""
+        return self.instances_dir / f"{label}.lock"
+
+    def driven(self, label: str) -> bool:
+        """A vastgpu holds the label's lock now (the lock ends with its process)."""
+        path = self.lock_path(label)
+        if not path.exists():
+            return False
+        with path.open("a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
 
     def clear_state(self, label: str) -> None:
         self.state_path(label).unlink(missing_ok=True)

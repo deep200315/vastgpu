@@ -57,6 +57,8 @@ def rental(instance_id: int = RUNNER, **changes: object) -> InstanceState:
         "watchdog_pid": 4242,
         "deadline_utc": NOW - timedelta(hours=2),
         "dph": 0.5,
+        "phase": "running",
+        "run_id": "20261103T050500Z-a1b2c3",
     }
     return InstanceState.model_validate(base | changes)
 
@@ -116,10 +118,12 @@ class World:
     watcher: FakeWatcher
     out: list[str]
 
+    boot: str | None = "boot-1"  # this Mac's boot, as sysctl kern.boottime would give it
+
     def sweep(self, *, quiet: bool = False) -> Report:
         return sweep(
             self.store, self.settings, self.clock, self.client, self.watcher, self.out.append,
-            quiet=quiet,
+            quiet=quiet, boot=lambda: self.boot,
         )  # fmt: skip
 
     def log(self) -> str:
@@ -232,8 +236,35 @@ def test_sweeping_again_does_nothing(world: World) -> None:
         "2026-11-03T11:00:00Z)"
     )
     out = len(world.out)
-    world.sweep(quiet=True)  # the agent's runs: silent when nothing is due
-    assert len(world.out) == out
+    world.sweep(quiet=True)  # the agent: names the live rental once per boot, nothing else
+    assert world.out[out:] == [LIVE_MODEL]
+    world.sweep(quiet=True)
+    assert len(world.out) == out + 1
+    world.boot = "boot-2"  # the Mac restarted: named again
+    world.sweep(quiet=True)
+    assert world.out[out + 1 :] == [LIVE_MODEL]
+
+
+LIVE_MODEL = (
+    "sweep: e-harbor-model instance 102: within its deadline 2026-11-03T11:00:00Z (phase "
+    "running), and no vastgpu is driving it. `vastgpu --project /p resume --stage harbor-model` "
+    "carries it on; `vastgpu --project /p down --stage harbor-model` ends it."
+)
+
+
+@pytest.mark.unit
+def test_a_live_rental_a_vastgpu_drives_is_not_named(world: World) -> None:
+    import fcntl
+
+    world.store.ensure()
+    with world.store.lock_path("e-harbor-model").open("a") as held:  # a run-all drives it
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert world.store.driven("e-harbor-model")
+        world.sweep()
+        assert LIVE_MODEL not in world.out
+    assert not world.store.driven("e-harbor-model")  # its process ended: the lock is gone
+    world.sweep()
+    assert LIVE_MODEL in world.out
 
 
 @pytest.mark.unit
@@ -275,12 +306,13 @@ def test_a_mac_rental_whose_watchdog_died_is_named_before_its_deadline(world: Wo
     world.store.write_state(rental(deadline_utc=NOW + timedelta(hours=1)))  # not due yet
     world.watcher.alive = False  # this Mac restarted
     world.sweep()
-    assert world.out[0] == (
-        "sweep: warning: e-harbor-runner instance 101 has no running Mac watchdog (pid 4242; "
-        "did this Mac restart?). The first sweep after 2026-11-03T10:00:00Z destroys it; "
-        "`vastgpu down` ends it now."
-    )
-    assert world.client.calls == []
+    assert (
+        "sweep: e-harbor-runner instance 101: within its deadline 2026-11-03T10:00:00Z (phase "
+        "running), and no vastgpu is driving it; its Mac watchdog is not running. `vastgpu "
+        "--project /p resume --stage harbor-runner` carries it on; `vastgpu --project /p down "
+        "--stage harbor-runner` ends it."
+    ) in world.out
+    assert world.client.calls == []  # never resumed, never destroyed before its deadline
 
 
 # the CLI, against the fake vastai ------------------------------------------------------------

@@ -13,7 +13,7 @@ A paired stage rents two vast.ai instances as one: a model box that serves on it
 and a runner that reaches it through an ssh tunnel, so several cheap GPUs can stand in for one
 expensive one. See "Paired stages" below.
 
-Version 0.11.1 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
+Version 0.12.0 (0.2.0 added VM stages, 0.3.0 the Kaggle backend, 0.3.1 fixed the offer
 re-check in `up`, 0.4.0 added Kaggle CPU sessions, extra datasets and kernel sources, 0.4.1 stops
 the e2e tests from leaving `vastgpu run-all` processes behind, 0.4.2 runs Kaggle kernels from
 the folders Kaggle unpacks uploads into, 0.5.0 rents offers a search did not show and adds
@@ -28,8 +28,11 @@ prices bandwidth into offers and `--cheapest`, and reads ledgers written by any 
 version, 0.11.0 lets a VM stage be watched from the owner's Mac instead, with `watchdog =
 "mac"`, as vast.ai would not create the destroy-only key, 0.11.1 adds `vastgpu sweep`, run
 first by every `up` and `run-all`, and an opt-in LaunchAgent that sweeps every 5 minutes, since a
-Mac watchdog dies when the Mac restarts). 0.11.x only adds: a project that leaves `watchdog` out
-behaves exactly as on 0.10.0.
+Mac watchdog dies when the Mac restarts, 0.12.0 makes a rental survive a power cut on the Mac:
+the run is detached on the instance, and `vastgpu resume` carries a rental on from wherever its
+vastgpu stopped). A project that leaves `watchdog` out uses the in-instance watchdog, as on
+0.10.0; from 0.12.0 every run is detached, and `run-all` on a stage with a rental recorded
+resumes it instead of refusing.
 
 ## Spend rule (from `../VASTAI.md`)
 
@@ -70,10 +73,11 @@ All take `--project <dir>` before the command; every stage command takes `--stag
 | `offers --stage S [--limit 10]` | One `vastai search offers` per `gpu_name`, merged, cheapest first: id, gpu, num_gpus, $/h, reliability, CUDA, VM (vms_enabled), location. For a paired stage, each side's list. |
 | `up --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | Rents one instance: the offer given, or with `--cheapest` the cheapest offer that fits the stage and `--max-dph` right now. Details below. |
 | `push --stage S` | Refuses a dirty tree (changes or untracked files) in the project or any extra repo, then for each: `git archive --format=tar HEAD` streamed into `ssh ... 'mkdir -p <remote_dir> && tar -xf - -C <remote_dir>'`. The instance needs only `tar`. A failure prints ssh's exit code and stderr. Records the SHAs in the state file. |
-| `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` over ssh, with the env below. Streams output live, tees it to `$VASTGPU_HOME/logs/`, exits with the remote exit code. |
+| `run --stage S` | `cd <remote_dir> && ( <setup> ) && ( <run> )` with the env below, started detached on the instance (it goes on if this Mac stops; see "Power cuts"), then polled over ssh every `VASTGPU_RUN_POLL_SECONDS` (30) until it ends. New output is printed and appended to `$VASTGPU_HOME/logs/` at each poll. Exits with the remote exit code (1 if the run died without one). |
+| `resume --stage S` | Carries on a rental whose vastgpu stopped (a power cut, a closed terminal) from its recorded phase: boot and arm, push, run or re-attach to its run, pull, down, on every exit path as `run-all`. A rental whose instance is gone is closed in the ledger. Sweeps first. See "Power cuts". |
 | `pull --stage S` | For each results path, `ssh ... 'cd <remote_dir> && tar -cf - -- <path>'` into a temp file, unpacked into the project with Python's `tarfile` (the `data` filter: no absolute paths, nothing outside the project). A missing path is a warning with ssh's exit code and tar's message. |
 | `down --stage S` | `vastai destroy instance <id> -y`, then polls `show instance` until it is gone (a 404 counts as gone), writes the ledger `down` record (end, hours, cost = real dph x hours) and clears the state file. Then, and only then, it stops a Mac watchdog (a failed destroy leaves it watching). For a paired stage, both sides that are recorded, each even if the other fails. |
-| `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Ends with the ledger line (dph x hours) and then what vast.ai billed (see "Billed cost"). |
+| `run-all --stage S (--offer ID \| --cheapest) --max-dph X [--max-hours H] --yes` | up, push, run, pull, down; on a stage with a rental recorded already, `resume` instead. down runs on every exit path (a `finally`, plus SIGINT/SIGTERM handlers that unwind cleanly; signals are held off while it destroys, and it retries 3 times). pull runs even if run failed. Exit code is run's, 130 on a signal, or 1 if a step failed. Ends with the ledger line (dph x hours) and then what vast.ai billed (see "Billed cost"). |
 | `run-all --stage P --cheapest --model-max-dph X --runner-max-dph Y --max-cost Z [--max-hours H] --yes` | A paired stage: both sides rented, model then runner run, both pulled, both destroyed on every exit path. See "Paired stages". |
 | `sweep [--quiet]` | Destroys every recorded rental past its deadline, of any project, and closes it in the ledger (`down`, then `cost` once the invoices have it). `up` and `run-all` run it first. Exit 1 if one could not be confirmed gone. See "Sweep". |
 | `sweep-agent install\|uninstall\|status` | The opt-in LaunchAgent that runs `sweep --quiet` at login and every 5 minutes. Nothing installs it but `install`. See "Sweep". |
@@ -330,12 +334,17 @@ not confirmed gone stays recorded for the next sweep, and the sweep exits 1. Run
 safe: a closed rental has no state file, so the next sweep finds nothing. A lock in
 `$VASTGPU_HOME` keeps two sweeps from closing one rental twice. Every step goes to the console
 and to `$VASTGPU_HOME/logs/sweep.log`, timestamped. No key is read: the `vastai` CLI uses the
-owner's login. It also warns about a Mac-watched rental not yet due whose watchdog is not running
-(after a restart), with its deadline. With nothing due it prints one line, or nothing with
-`--quiet`.
+owner's login. With nothing due it prints one line, or nothing with `--quiet`.
 
-`up` and `run-all` sweep first, quietly. A rental the sweep could not confirm gone is a warning,
-and the new rental goes ahead.
+It never resumes a rental. For each one still within its deadline that no vastgpu is driving
+(its run-all or resume died with the Mac; see "Power cuts"), it prints one line: its deadline,
+its phase, whether its Mac watchdog is running, and the `resume` and `down` commands for it.
+With `--quiet` (the agent) it names each such rental once per boot of this Mac (`sysctl
+kern.boottime`, remembered in `$VASTGPU_HOME/sweep-reported.json`), so the agent's log gets one
+line per rental after a restart, not one every 5 minutes.
+
+`up`, `run-all` and `resume` sweep first, quietly, without naming live rentals. A rental the sweep
+could not confirm gone is a warning, and the command goes ahead.
 
 **The sweep agent** (opt-in, macOS): `vastgpu sweep-agent install` writes
 `~/Library/LaunchAgents/local.vastgpu.sweep.plist` and loads it with `launchctl bootstrap
@@ -350,6 +359,58 @@ it is installed and loaded and its last exit code; `sweep-agent uninstall` unloa
 bootout`) and deletes the plist. It is persistent configuration, so nothing installs it but
 `install`, which the owner runs or approves. The plist points at this checkout's `.venv`: run
 `install` again after moving or recreating it.
+
+### Power cuts: detached runs and `resume`
+
+The owner's Mac loses power about hourly (2026-11-04: it booted at 09:56, 11:49, 12:39 and 13:34
+IST), and each cut killed `run-all` along with the ssh session that carried the stage's run.
+Since 0.12.0 a rental survives that.
+
+**The run is detached on the instance** (`core/remote_run.py`). `run` writes the command (exports,
+`cd`, setup, run) to `$HOME/.vastgpu-run/<run id>/cmd.sh` on the instance and starts it in its
+own session (`setsid` where there is one, SIGHUP ignored, stdin from /dev/null), with its output
+in `log` there. A wrapper records its pid and then its exit code in `exit`. `mkdir started` is
+atomic, so launching the same id twice starts one run. The Mac then polls with short ssh calls
+every `VASTGPU_RUN_POLL_SECONDS` (30). Each poll answers the run's status (`exit <code>`,
+running, crashed: its process gone without an exit code, starting, absent: never launched) and
+the log bytes since the last poll, at most 1 MiB, which the Mac prints and appends to its copy of
+the log. No ssh session lasts longer than one poll. An ssh failure is retried at the next poll;
+if vast.ai then says the instance is gone, the wait ends. The instance needs bash and coreutils
+(`tail`, `head`, `tr`), which every Ubuntu-based image has.
+
+**Each state file records how far its rental got:** its `phase` (created, up, pushed, running,
+ran, pulled), the run's id and exit code, whether a pair's runner has the throwaway key, and the
+boot and arm timeouts it waits with (`boot_timeout_s`, `arm_timeout_s`, from
+`VASTGPU_*_TIMEOUT_S` at create).
+
+**`vastgpu resume --stage S`** carries the rental on from its phase, on every exit path as
+`run-all`, and `run-all` does the same when the stage has a rental recorded:
+
+- **created**: waits for running within the recorded boot timeout, counted from create, so a
+  box stuck in created or loading past it is destroyed at the first answer. Then it waits for the
+  watchdog to arm (or for SSH, Mac-watched) and goes on.
+- **up**: push, then run.
+- **pushed** or **running**: re-attaches to the recorded run, which goes on whatever happened
+  to the Mac: it waits for it and keeps one log across the cut. A run the instance never got
+  (the Mac died between recording and launching it) is started under the same id. A run that
+  crashed counts as exit 1.
+- **ran**: pull, then down. **pulled**: down.
+- **The instance is gone** (its watchdog or vast.ai destroyed it): the rental is closed in the
+  ledger (`resume: the instance was already gone`) and resume exits 1.
+- **A Mac watchdog** that died with the Mac is started again, for the same deadline.
+- **A pair**: each side carries on from its own phase, the key is given to the runner once,
+  and the runner starts only after the model side exited 0. If either box is gone, no new run
+  starts: a run still going on the other is waited for and pulled, then both are closed.
+
+One vastgpu drives a rental at a time. `run-all` and `resume` hold a lock (flock on
+`instances/<label>.lock`) that ends with their process, so a power cut frees it, and a second
+`run-all` or `resume` of the same rental refuses while the first runs. A state file written
+before 0.12.0 has no phase, so resume refuses it and names the `down` command.
+
+Resuming stays a manual or `run-all` action. The sweep agent never resumes; it only names, once
+per boot, each rental within its deadline that no vastgpu drives (see "Sweep"). The deadline
+holds throughout: the watchdog, the Mac's or the instance's, destroys the instance at its
+deadline whether or not anything resumed it, and the sweep destroys any rental past it.
 
 ### Kaggle stages (`backend = "kaggle"`)
 
@@ -489,6 +550,9 @@ pair = { model = "tbench-model", runner = "tbench-runner", port = 8000 }
    `results` must be different paths. Destroys both on every exit path (SIGINT/SIGTERM
    included), and prints both ledger lines and the pair's total.
 
+Both runs are detached on their boxes, and `resume --stage <pair>` carries a pair on after a
+power cut (see "Power cuts").
+
 Both sides' `up` records in the ledger (and their state files) carry `pair: "<project>-<pair>"`.
 
 ## Environment on the instance (`run`)
@@ -535,9 +599,13 @@ On each side of a paired stage, also:
   record kind it does not know is kept and left out of the sums. Only a line that is not JSON,
   or lacks a field every version writes, is an error. Versions before 0.10.0 refuse any
   unknown field, so run every project's vastgpu at 0.10.0 or later.
-- `instances/<label>.json`: the current instance for a project+stage (with a Mac watchdog's
-  pid).
-- `logs/<label>-<instance>-<time>.log`: `run` output.
+- `instances/<label>.json`: the current instance for a project+stage, with its phase, its
+  run's id and exit code, its timeouts and a Mac watchdog's pid.
+- `instances/<label>.lock`: held by the vastgpu driving that rental (run-all or resume).
+- `logs/<label>-<instance>-<run id>.log`: a run's output, one file across a power cut.
+- `sweep-reported.json`: the live rentals the agent named since this Mac booted.
+- On the instance, `$HOME/.vastgpu-run/<run id>/`: the detached run's command, pid, log and
+  exit code.
 - `logs/<label>-<instance>-mac-watchdog.log`: a Mac watchdog's steps, timestamped.
 - `logs/sweep.log` and `logs/sweep-agent.log`: what each sweep did, and the agent's output.
 - `sweep.lock`: one sweep at a time.
@@ -548,7 +616,7 @@ On each side of a paired stage, also:
   stages"). vastgpu only reads it, to hand it to a VM over ssh.
 
 Other settings (`.env.example`): `VASTGPU_POLL_SECONDS` (10), `VASTGPU_BOOT_TIMEOUT_S` (1200),
-`VASTGPU_ARM_TIMEOUT_S` (900), `VASTGPU_DESTROY_TIMEOUT_S` (180).
+`VASTGPU_ARM_TIMEOUT_S` (900), `VASTGPU_DESTROY_TIMEOUT_S` (180), `VASTGPU_RUN_POLL_SECONDS` (30).
 
 ## vast.ai facts this relies on
 
@@ -660,8 +728,8 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   test calls the real Kaggle. `HOME` is a temp folder, so the real
   `~/.config/vastai` is out of reach, and a test fails if the real tools come first on PATH.
 - **Markers.** Every test has exactly one tier, `unit`, `integration`, `e2e` or `live` (the run
-  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 119 unit,
-  123 integration, 9 e2e, 4 live, 29 contract.
+  stops at collection otherwise), and `contract` is added on top. `make test-counts`: 123 unit,
+  144 integration, 10 e2e, 4 live, 29 contract.
 - **No network.** Any connect off this machine, or DNS lookup, raises in every non-live test and
   in the Python processes they start, the fakes included (`tests/netguard/`).
 - **Deterministic.** Commands run in-process on a fake clock (`vastgpu.cli.CLOCK`) that moves
@@ -692,6 +760,22 @@ file. It passes from a fresh clone in a clean shell and never touches the networ
   the tests check that) and a temp HOME: the plist's path and content, no key in it, reload,
   status and uninstall. An e2e test runs the plist's own command with only its own environment,
   as launchd would, and it sweeps.
+- **Power cuts.** The detached run's own scripts run for real under bash on this machine (the
+  "ssh" is `bash -c`): a finished run's exit code and log, a run polled while it goes on (each
+  log byte once), one whose process was killed without an exit code (crashed), one the instance
+  never got (started, or crashed without a way to start it), a launch sent twice (one run), a
+  log of more than 2 MiB read in pieces, and an unreachable instance waited on until vast.ai says
+  it is gone. Through the CLI, with the fake `vastai` and `ssh` emulating the detached run:
+  resume re-attaches to a run still going, one that finished while the Mac was off, one that
+  crashed, and one the box never got; it closes a box that is gone, destroys one stuck booting
+  past its recorded boot timeout, and carries one still booting, or up but not pushed, through
+  to the end. `run-all` with a rental recorded resumes it; a rental another vastgpu drives is
+  left to it; a state file from before 0.12.0 is refused; a Mac watchdog that died is started
+  again for the same deadline; each rental records its timeouts and the sweep counts them; a
+  pair re-attaches to its runner, or closes both when the runner is gone. An e2e test SIGKILLs
+  a real `vastgpu run-all`'s process group mid-run (the run really detached on this machine),
+  then `vastgpu resume` waits for the same run, pulls its result and destroys, with one log
+  across the cut.
 - **Contract tests** parse every vast.ai answer shape vastgpu relies on, including both
   field-name variants and the shapes it must refuse. No real vast.ai call has been recorded, so
   every fixture is synthetic; `tests/fixtures/README.md` lists each with its source, and a test

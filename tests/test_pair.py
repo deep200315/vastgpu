@@ -14,6 +14,7 @@ import pytest
 
 from tests.conftest import INSTANCE_ID, PROJECT_TOML, WATCHDOG_KEY, Fake
 from tests.test_run_all import _running
+from vastgpu.core import remote_run
 from vastgpu.core.pair import pair_env, tunnel_commands
 from vastgpu.core.project import get_stage
 from vastgpu.core.store import Store
@@ -101,11 +102,11 @@ def destroyed(fake: Fake) -> list[int]:
 
 
 def runs(fake: Fake) -> list[tuple[str, str]]:
-    """(instance, command) of every stage run, in order."""
+    """(instance, command) of every stage run started (detached), in order."""
     return [
-        (Path(next(a for a in c if a.startswith("UserKnownHostsFile="))).name, c[-1])
+        (Path(next(a for a in c if a.startswith("UserKnownHostsFile="))).name, started[1])
         for c in fake.ssh_calls()
-        if c[-1].startswith("export VASTGPU_")
+        if (started := remote_run.launched(c[-1])) is not None
     ]
 
 

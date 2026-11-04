@@ -417,7 +417,7 @@ def test_run_all_starts_the_watcher_and_its_end_stops_it(mac: Fake) -> None:
                         "--yes")  # fmt: skip
     assert result.exit_code == 0, result.output
     assert len(mac.watcher.starts) == 1 and mac.watcher.stops == [4242]
-    (stage_run,) = [c[-1] for c in mac.ssh_calls() if c[-1].startswith("export VASTGPU_")]
+    ((_, stage_run),) = runs(mac)
     assert "VASTGPU_DEADLINE_UTC=2026-11-03T12:00:00Z" in stage_run
     assert [r["kind"] for r in mac.ledger_lines()] == ["up", "down", "cost"]
 
